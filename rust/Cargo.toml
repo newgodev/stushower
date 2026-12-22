@@ -1,8 +1,8 @@
 [package]
 name = "stushower-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "stushower — multi-core incremental Rust scanner for Claude Code and Google Antigravity transcripts"
+description = "stushower — multi-core incremental Rust scanner for Claude Code, Google Antigravity, and DeepSeek Harness (.dsh) transcripts with auto-model detection"
 license = "MIT"
 
 [dependencies]

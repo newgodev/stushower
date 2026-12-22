@@ -1,5 +1,10 @@
 board.html
 stats-data.js
+model_registry.json
+pos.json
+board_prefs.json
+local_live.json
+local_live.js
 .counter-cache.json
 .counter-cache.json.tmp
 .counter-cache-rs.json
@@ -16,11 +21,14 @@ stats-data.js
 .ag-meta.json.tmp
 stushower-core
 stushower-core.exe
+stushower-board
+stushower-board.exe
 counter-core
 counter-core.exe
 ngstats-core
 ngstats-core.exe
 rust/target/
+board/target/
 __pycache__/
 *.pyc
 *.tmp

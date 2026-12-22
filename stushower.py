@@ -29,6 +29,7 @@ TEMPLATE = os.path.join(HERE, "template.html")
 DEFAULT_CLAUDE_ROOT = os.path.expanduser(os.path.join("~", ".claude", "projects"))
 DEFAULT_AG_ROOT = os.path.expanduser(os.path.join("~", ".gemini", "antigravity", "brain"))
 DEFAULT_AG_DB = os.path.expanduser(os.path.join("~", ".gemini", "antigravity", "conversation_summaries.db"))
+DEFAULT_DSH_ROOT = os.path.expanduser(os.path.join("~", ".dsh", "storages", "session_projcache", "sessions"))
 
 JE = {"user", "assistant", "attachment", "system"}
 LOCAL = datetime.datetime.now().astimezone().tzinfo
@@ -62,14 +63,22 @@ PRICE = {
     "gemini-4-hydrogen-xhigh": (1.25, 10.0, 0.125, 1.5),
     "gemini-4-hydrogen-tiered-high": (0.5, 3.0, 0.05, 0.6),
     "gemini-4-hydrogen-tiered-xhigh": (0.5, 3.0, 0.05, 0.6),
+    "gemini-helium-xhigh": (1.5, 10.0, 0.15, 1.875),
+    "gemini-pro-orchestrator": (2.0, 12.0, 0.2, 2.5),
+    "deepseek-flash": (0.28, 0.42, 0.028, 0.28),
+    "deepseek-v4-pro": (0.55, 2.19, 0.07, 0.55),
 }
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 
 def get_price(model):
     if model in PRICE:
         return PRICE[model]
     m = (model or "").lower()
+    if m.startswith("deepseek"):
+        return (0.55, 2.19, 0.07, 0.55) if ("pro" in m or "r1" in m) else (0.28, 0.42, 0.028, 0.28)
+    if "helium" in m:
+        return (1.5, 10.0, 0.15, 1.875)
     if "carbon" in m:
         return (5.0, 25.0, 0.5, 6.25)
     if "neon" in m or "pro" in m:
@@ -178,6 +187,86 @@ def list_ag_files(ag_root, ag_meta):
             out.append((tp, bool(m.get("sub", False)), title, bool(m.get("running", False))))
     return out
 
+
+def list_dsh_files(dsh_root):
+    out = []
+    if not dsh_root or not os.path.isdir(dsh_root):
+        return out
+    for name in os.listdir(dsh_root):
+        if not name.endswith(".json"):
+            continue
+        p = os.path.join(dsh_root, name)
+        if os.path.isfile(p):
+            out.append(p)
+    return out
+
+
+def scan_dsh(path):
+    days, hours = {}, {}
+    slots = collections.Counter()
+    title = None
+    first = last = None
+    last_model = None
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        obj = json.load(fh)
+    if not isinstance(obj, dict):
+        return None
+    model = (obj.get("model") or "deepseek-flash").strip() or "deepseek-flash"
+    last_model = model
+    msgs = obj.get("messages") or []
+    turns = 0
+    for msg in msgs:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "user":
+            turns += 1
+            if not title:
+                c = msg.get("content")
+                if isinstance(c, str) and c.strip():
+                    title = " ".join(c.strip().split())[:72]
+    t_in = int(obj.get("total_input_tokens") or 0)
+    t_out = int(obj.get("total_output_tokens") or 0)
+    t_ca = int(obj.get("total_cache_hit_tokens") or 0)
+    t_cw = int(obj.get("total_cache_miss_tokens") or 0)
+    tt = t_in + t_out + t_ca
+    ts_raw = obj.get("updated_at") or obj.get("created_at")
+    q = parse_ts(ts_raw) if isinstance(ts_raw, str) else None
+    if q is None:
+        try:
+            q = datetime.datetime.fromtimestamp(os.path.getmtime(path), LOCAL)
+        except OSError:
+            q = datetime.datetime.now(LOCAL)
+    first = last = q
+    d = q.date().isoformat()
+    hh = d + " %02d" % q.hour
+    D = days[d] = {
+        "s": 1, "m": max(turns * 2, 1), "t": 0, "tok": tt, "c": 0.0, "sv": 0.0,
+        "cm": {}, "bm": {model: tt} if tt > 0 else {},
+        "u": {model: [t_in, t_out, t_ca, t_cw]} if tt > 0 else {},
+        "h": [0] * 24,
+    }
+    D["h"][q.hour] = 1
+    H = hours[hh] = {"m": max(turns * 2, 1), "bm": {model: tt} if tt > 0 else {}, "cm": {}}
+    slots[int(q.timestamp() // 600)] += 1
+    pr = get_price(model)
+    if pr and tt > 0:
+        cost = (t_in * pr[0] + t_out * pr[1] + t_ca * pr[2] + t_cw * pr[3]) / 1e6
+        D["c"] = cost
+        D["sv"] = t_ca * max(0.0, pr[0] - pr[2]) / 1e6
+        D["cm"][model] = cost
+        H["cm"][model] = cost
+    return {
+        "src": "dsh",
+        "sub": False,
+        "offset": 0,
+        "days": days,
+        "hours": hours,
+        "slots": {str(k): v for k, v in slots.items()},
+        "title": title or ("DSH " + os.path.splitext(os.path.basename(path))[0][:8]),
+        "first": first.isoformat(),
+        "last": last.isoformat(),
+        "last_model": last_model,
+    }
 
 def scan_claude(path, sub):
     days, hours = {}, {}
@@ -399,19 +488,27 @@ def scan_ag(path, sub, title, size, prev=None):
     return entry
 
 
-def build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db):
+def build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db, dsh_root="", model_reg="", merge_cache="", merge_meta="", merge_tag="[PEER]"):
     meta_path = os.path.join(out_dir, ".ag-meta.json")
-    cache_path = os.path.join(out_dir, ".counter-cache-rs.json")
-    out_json = os.path.join(out_dir, ".counter-out-rs.json")
+    cache_path = os.path.join(out_dir, ".stushower-cache-rs.json")
+    out_json = os.path.join(out_dir, ".stushower-out-rs.json")
+    if not model_reg:
+        model_reg = os.path.join(out_dir, "model_registry.json")
     export_ag_meta(ag_db, meta_path)
     cmd = [
         rust_bin,
         "--claude-root", claude_root or "",
         "--ag-root", ag_root or "",
+        "--dsh-root", dsh_root or "",
         "--ag-meta", meta_path,
         "--cache", cache_path,
         "--out-json", out_json,
+        "--model-registry", model_reg,
     ]
+    if merge_cache and os.path.isfile(merge_cache):
+        cmd += ["--merge-cache", merge_cache, "--merge-tag", merge_tag or "[PEER]"]
+        if merge_meta and os.path.isfile(merge_meta):
+            cmd += ["--merge-meta", merge_meta]
     kwargs = {"capture_output": True, "timeout": 180}
     if os.name == "nt":
         kwargs["creationflags"] = 0x08000000
@@ -423,7 +520,7 @@ def build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db):
         return json.load(f)
 
 
-def build_python(out_dir, claude_root, ag_root, ag_db):
+def build_python(out_dir, claude_root, ag_root, ag_db, dsh_root=""):
     t0 = time.time()
     now = datetime.datetime.now(LOCAL)
     today = now.date().isoformat()
@@ -479,11 +576,31 @@ def build_python(out_dir, claude_root, ag_root, ag_db):
         fresh[p] = r
         rescanned += 1
 
+    for p in list_dsh_files(dsh_root):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        sig = [st.st_mtime_ns, st.st_size]
+        old = cache.get(p)
+        if old and old.get("sig") == sig:
+            fresh[p] = old
+            continue
+        try:
+            r = scan_dsh(p)
+        except Exception:
+            continue
+        if not r:
+            continue
+        r["sig"] = sig
+        fresh[p] = r
+        rescanned += 1
+
     changed = rescanned > 0 or len(fresh) != (len(cache) - (1 if "__v" in cache else 0))
     if changed:
         try:
             os.makedirs(out_dir, exist_ok=True)
-            tmp = cache_path + ".tmp"
+            tmp = "%s.%d.tmp" % (cache_path, os.getpid())
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(dict(fresh, __v=CACHE_VERSION), f, separators=(",", ":"))
             os.replace(tmp, cache_path)
@@ -494,8 +611,8 @@ def build_python(out_dir, claude_root, ag_root, ag_db):
     todayh = [{"m": 0, "bm": {}, "cm": {}} for _ in range(24)]
     slot_sess = collections.defaultdict(int)
     lanes, top_chats, longest, agents, running = [], [], 0.0, 0, 0
-    src_tok = {"ag": 0, "claude": 0}
-    src_today_tok = {"ag": 0, "claude": 0}
+    src_tok = {"ag": 0, "claude": 0, "dsh": 0}
+    src_today_tok = {"ag": 0, "claude": 0, "dsh": 0}
     t_start = int(datetime.datetime.fromisoformat(today + "T00:00:00").replace(tzinfo=LOCAL).timestamp() // 600)
     nowslot = int(now.timestamp() // 600)
 
@@ -618,18 +735,18 @@ def write_board(out_dir, data):
         ("board.html", tpl.replace("__DATA__", blob).replace("__BUILD__", bid)),
     ):
         path = os.path.join(out_dir, name)
-        tmp = path + ".tmp"
+        tmp = "%s.%d.tmp" % (path, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(content)
         os.replace(tmp, path)
 
 
-def build(out_dir, claude_root=DEFAULT_CLAUDE_ROOT, ag_root=DEFAULT_AG_ROOT, ag_db=DEFAULT_AG_DB, use_rust=True):
+def build(out_dir, claude_root=DEFAULT_CLAUDE_ROOT, ag_root=DEFAULT_AG_ROOT, ag_db=DEFAULT_AG_DB, dsh_root=DEFAULT_DSH_ROOT, model_reg="", merge_cache="", merge_meta="", merge_tag="[PEER]", use_rust=True):
     rust_bin = find_rust_bin() if use_rust else None
     if rust_bin:
-        data = build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db)
+        data = build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db, dsh_root=dsh_root, model_reg=model_reg, merge_cache=merge_cache, merge_meta=merge_meta, merge_tag=merge_tag)
     else:
-        data = build_python(out_dir, claude_root, ag_root, ag_db)
+        data = build_python(out_dir, claude_root, ag_root, ag_db, dsh_root=dsh_root)
     write_board(out_dir, data)
     return int(data.get("rescanned", 0)), int(data.get("files", 0)), data
 
@@ -643,6 +760,11 @@ def main():
     ap.add_argument("--claude-root", default=DEFAULT_CLAUDE_ROOT, help="Claude Code projects directory")
     ap.add_argument("--ag-root", default=DEFAULT_AG_ROOT, help="Google Antigravity brain directory")
     ap.add_argument("--ag-db", default=DEFAULT_AG_DB, help="Google Antigravity conversation_summaries.db")
+    ap.add_argument("--dsh-root", default=DEFAULT_DSH_ROOT, help="DeepSeek Harness (.dsh) sessions directory")
+    ap.add_argument("--model-registry", default="", help="Path to persistent model_registry.json")
+    ap.add_argument("--merge-cache", default="", help="Optional peer machine stushower cache JSON to merge")
+    ap.add_argument("--merge-meta", default="", help="Optional peer machine .ag-meta.json")
+    ap.add_argument("--merge-tag", default="[PEER]", help="Title prefix tag for peer machine sessions")
     a = ap.parse_args()
     out_dir = os.path.abspath(os.path.expanduser(a.out))
 
@@ -654,12 +776,17 @@ def main():
                 claude_root=os.path.expanduser(a.claude_root),
                 ag_root=os.path.expanduser(a.ag_root),
                 ag_db=os.path.expanduser(a.ag_db),
+                dsh_root=os.path.expanduser(a.dsh_root),
+                model_reg=os.path.expanduser(a.model_registry) if a.model_registry else "",
+                merge_cache=os.path.expanduser(a.merge_cache) if a.merge_cache else "",
+                merge_meta=os.path.expanduser(a.merge_meta) if a.merge_meta else "",
+                merge_tag=a.merge_tag,
                 use_rust=not a.no_rust,
             )
             eng = data.get("engine", "py")
             st = data.get("srcTok") or {}
-            msg = "built board.html [%s] from %d files (%d rescanned, AG=%d tok, Claude=%d tok) in %.2fs" % (
-                eng, total, rescanned, int(st.get("ag", 0)), int(st.get("claude", 0)), time.time() - t0,
+            msg = "built board.html [%s] from %d files (%d rescanned, AG=%d tok, DSH=%d tok, Claude=%d tok) in %.2fs" % (
+                eng, total, rescanned, int(st.get("ag", 0)), int(st.get("dsh", 0)), int(st.get("claude", 0)), time.time() - t0,
             )
         except Exception as e:
             msg = "error: %r" % e

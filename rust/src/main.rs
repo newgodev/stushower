@@ -9,27 +9,21 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 8;
 
 fn get_price(model: &str) -> Option<[f64; 4]> {
     match model {
-        // Claude Code & Anthropic models (USD / 1M tokens: input, output, cache read, cache write)
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => {
             Some([5.0, 25.0, 0.5, 6.25])
         }
         "claude-opus-5-5" | "claude-opus-5-5-high" => Some([4.0, 20.0, 0.2, 5.0]),
-        "claude-opus-4-1" | "claude-opus-4" => Some([15.0, 75.0, 1.5, 18.75]),
         "claude-sonnet-5-5" | "claude-sonnet-5-5-high" | "claude-sonnet-5" => {
             Some([2.0, 10.0, 0.2, 2.5])
         }
-        "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4" | "claude-3-7-sonnet" => {
-            Some([3.0, 15.0, 0.3, 3.75])
-        }
+        "claude-sonnet-4-6" => Some([3.0, 15.0, 0.3, 3.75]),
         "claude-fable-5-1" => Some([10.0, 50.0, 0.25, 12.5]),
         "claude-fable-5" => Some([10.0, 50.0, 1.0, 12.5]),
         "claude-haiku-4-5" => Some([1.0, 5.0, 0.1, 1.25]),
-        "claude-3-5-haiku" => Some([0.8, 4.0, 0.08, 1.0]),
-        // Google Antigravity / Gemini models
         "gemini-4-neon-xhigh" | "gemini-4-neon-high" => Some([2.0, 12.0, 0.2, 2.5]),
         "gemini-4-carbon-high" => Some([5.0, 25.0, 0.5, 6.25]),
         "gemini-4-hydrogen-xhigh" => Some([1.25, 10.0, 0.125, 1.5]),
@@ -44,19 +38,286 @@ fn get_price(model: &str) -> Option<[f64; 4]> {
                 Some([2.0, 12.0, 0.2, 2.5])
             } else if m.contains("hydrogen") || m.contains("flash") {
                 Some([0.5, 3.0, 0.05, 0.6])
-            } else if m.contains("fable") {
-                Some([10.0, 50.0, 0.25, 12.5])
             } else if m.contains("opus") {
                 Some([4.0, 20.0, 0.2, 5.0])
             } else if m.contains("sonnet") {
                 Some([2.0, 10.0, 0.2, 2.5])
             } else if m.contains("haiku") {
                 Some([1.0, 5.0, 0.1, 1.25])
-            } else {
+            } else if m.contains("helium") {
+                Some([3.5, 18.0, 0.35, 4.5])
+            } else if m.contains("orchestrator") {
+                Some([2.0, 12.0, 0.2, 2.5])
+            } else if m.contains("deepseek") {
+                if m.contains("pro") || m.contains("r1") || m.contains("v4") {
+                    Some([0.55, 2.19, 0.14, 0.55])
+                } else {
+                    Some([0.27, 1.10, 0.07, 0.27])
+                }
+            } else if m.contains("gpt-5") || m.contains("codex") || m.contains("o3") || m.contains("o4") {
+                Some([2.5, 10.0, 0.625, 2.5])
+            } else if m.contains("grok") {
+                Some([2.0, 10.0, 0.5, 2.0])
+            } else if m.contains("qwen") || m.contains("llama") {
+                Some([0.4, 1.2, 0.1, 0.4])
+            } else if m.starts_with("local:") {
                 None
+            } else {
+                // Auto-fallback tier for brand-new unseen cloud models so API value never drops to $0
+                Some([1.5, 7.5, 0.15, 1.875])
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ModelMeta {
+    id: String,
+    name: String,
+    source: String,
+    price: [f64; 4],
+    hsl: [f32; 3],
+    first_seen: String,
+    auto_detected: bool,
+    total_tok: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ModelRegistry {
+    version: u32,
+    models: BTreeMap<String, ModelMeta>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct HealthCheck {
+    local_ag: usize,
+    peer_ag: usize,
+    local_dsh: usize,
+    peer_dsh: usize,
+    local_claude: usize,
+    peer_claude: usize,
+    local_ag_tok: u64,
+    peer_ag_tok: u64,
+    local_dsh_tok: u64,
+    peer_dsh_tok: u64,
+    peer_merged: bool,
+    total_models: usize,
+    auto_models: usize,
+}
+
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn infer_model_source(model: &str, file_src: &str) -> String {
+    let low = model.to_ascii_lowercase();
+    if low.starts_with("local:") || file_src == "local" {
+        "local".to_string()
+    } else if low.starts_with("deepseek") || low.starts_with("dsh:") || file_src == "dsh" {
+        "dsh".to_string()
+    } else if low.starts_with("gemini")
+        || low.starts_with("model_placeholder")
+        || file_src == "ag"
+        || low.ends_with("-high")
+        || low.ends_with("-xhigh")
+        || low.ends_with("-medium")
+        || low.ends_with("-low")
+    {
+        "ag".to_string()
+    } else if !file_src.is_empty() {
+        file_src.to_string()
+    } else {
+        "claude".to_string()
+    }
+}
+
+fn is_builtin_known_model(m: &str) -> bool {
+    matches!(
+        m,
+        "claude-opus-5"
+            | "claude-opus-4-8"
+            | "claude-opus-4-7"
+            | "claude-opus-4-6"
+            | "claude-opus-5-5"
+            | "claude-opus-5-5-high"
+            | "claude-sonnet-5-5"
+            | "claude-sonnet-5-5-high"
+            | "claude-sonnet-5"
+            | "claude-sonnet-4-6"
+            | "claude-fable-5-1"
+            | "claude-fable-5"
+            | "claude-haiku-4-5"
+            | "gemini-4-neon-xhigh"
+            | "gemini-4-neon-high"
+            | "gemini-4-carbon-high"
+            | "gemini-4-hydrogen-xhigh"
+            | "gemini-4-hydrogen-tiered-high"
+            | "gemini-4-hydrogen-tiered-xhigh"
+    )
+}
+
+fn auto_pretty_name(m: &str, src: &str) -> String {
+    match m {
+        "gemini-4-neon-xhigh" => return "Gemini 4 Neon (XHigh)".to_string(),
+        "gemini-4-neon-high" => return "Gemini 4 Neon (High)".to_string(),
+        "gemini-4-neon-medium" => return "Gemini 4 Neon (Med)".to_string(),
+        "gemini-4-neon-low" => return "Gemini 4 Neon (Low)".to_string(),
+        "gemini-4-carbon-high" => return "Gemini 4 Carbon (High)".to_string(),
+        "gemini-4-carbon-medium" => return "Gemini 4 Carbon (Med)".to_string(),
+        "gemini-4-carbon-low" => return "Gemini 4 Carbon (Low)".to_string(),
+        "gemini-4-hydrogen-xhigh" => return "Gemini 4 Hydrogen (XH)".to_string(),
+        "gemini-4-hydrogen-medium" => return "Gemini 4 Hydrogen (Med)".to_string(),
+        "gemini-4-hydrogen-tiered-high" => return "Gemini 4 Hydrogen Tiered".to_string(),
+        "gemini-4-hydrogen-tiered-xhigh" => return "Gemini 4 Hydrogen Tiered+".to_string(),
+        "gemini-helium-xhigh" => return "Gemini Helium (XH)".to_string(),
+        "gemini-pro-orchestrator" => return "Gemini Pro Orchestrator".to_string(),
+        "deepseek-flash" => return "DeepSeek Flash (DSH)".to_string(),
+        "deepseek-v4-pro" => return "DeepSeek V4 Pro (DSH)".to_string(),
+        "claude-opus-5-5-high" => return "Opus 5.5 (AG)".to_string(),
+        "claude-sonnet-5-5-high" => return "Sonnet 5.5 (AG)".to_string(),
+        _ => {}
+    }
+    if m.starts_with("MODEL_PLACEHOLDER") {
+        return "AG Model (Preview)".to_string();
+    }
+    let clean = m.strip_prefix("local:").unwrap_or(m);
+    let raw_segs: Vec<&str> = clean.split(|c| c == '-' || c == '_').filter(|s| !s.is_empty()).collect();
+    if raw_segs.first().map(|s| s.eq_ignore_ascii_case("claude")).unwrap_or(false) && raw_segs.len() >= 2 {
+        let mut fam = String::new();
+        let mut ver: Vec<&str> = Vec::new();
+        let mut tag: Option<&str> = None;
+        for &seg in &raw_segs[1..] {
+            let low = seg.to_ascii_lowercase();
+            if low == "high" || low == "xhigh" || low == "medium" || low == "low" {
+                tag = Some(if src == "ag" { "AG" } else { seg });
+            } else if seg.len() == 8 && seg.chars().all(|c| c.is_ascii_digit()) {
+                // strip YYYYMMDD snapshot suffix
+            } else if seg.chars().all(|c| c.is_ascii_digit()) {
+                ver.push(seg);
+            } else if fam.is_empty() {
+                let mut ch = seg.chars();
+                if let Some(c) = ch.next() {
+                    fam = c.to_uppercase().to_string() + ch.as_str();
+                }
+            }
+        }
+        if !fam.is_empty() {
+            let mut out = if ver.is_empty() {
+                fam
+            } else {
+                format!("{} {}", fam, ver.join("."))
+            };
+            if let Some(t) = tag {
+                out.push_str(&format!(" ({})", t));
+            }
+            return out;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for seg in raw_segs {
+        let low = seg.to_ascii_lowercase();
+        let tok = match low.as_str() {
+            "xhigh" => "(XH)".to_string(),
+            "high" => "(H)".to_string(),
+            "medium" => "(Med)".to_string(),
+            "low" => "(Low)".to_string(),
+            "deepseek" => "DeepSeek".to_string(),
+            "gpt" => "GPT".to_string(),
+            "v4" => "V4".to_string(),
+            "v3" => "V3".to_string(),
+            "v5" => "V5".to_string(),
+            _ => {
+                let mut ch = seg.chars();
+                match ch.next() {
+                    Some(c) => c.to_uppercase().to_string() + ch.as_str(),
+                    None => String::new(),
+                }
+            }
+        };
+        if seg.chars().all(|c| c.is_ascii_digit()) && seg.len() <= 2 {
+            if let Some(prev) = parts.last_mut() {
+                if prev.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    prev.push('.');
+                    prev.push_str(seg);
+                    continue;
+                }
+            }
+        }
+        parts.push(tok);
+    }
+    let joined = parts.join(" ");
+    match src {
+        "local" => format!("{} (Local)", joined),
+        "dsh" => {
+            if joined.contains("DSH") {
+                joined
+            } else {
+                format!("{} (DSH)", joined)
+            }
+        }
+        _ => joined,
+    }
+}
+
+fn infer_hsl(m: &str, src: &str) -> [f32; 3] {
+    let low = m.to_ascii_lowercase();
+    if src == "local" || low.starts_with("local:") {
+        return [145.0, 82.0, 52.0];
+    }
+    if src == "dsh" || low.starts_with("deepseek") {
+        if low.contains("pro") || low.contains("r1") {
+            return [238.0, 84.0, 68.0];
+        }
+        return [217.0, 91.0, 62.0];
+    }
+    if low.contains("helium") {
+        return [328.0, 82.0, 65.0];
+    }
+    if low.contains("orchestrator") {
+        return [186.0, 82.0, 56.0];
+    }
+    if low.contains("neon") {
+        if low.contains("xhigh") {
+            return [199.0, 89.0, 58.0];
+        } else if low.contains("high") {
+            return [199.0, 85.0, 72.0];
+        } else {
+            return [205.0, 78.0, 66.0];
+        }
+    }
+    if low.contains("carbon") {
+        if low.contains("high") {
+            return [268.0, 83.0, 68.0];
+        } else {
+            return [276.0, 74.0, 64.0];
+        }
+    }
+    if low.contains("hydrogen") {
+        if low.contains("tiered") {
+            return [162.0, 72.0, 48.0];
+        }
+        return [174.0, 72.0, 54.0];
+    }
+    if low.ends_with("-high") && low.contains("claude") {
+        return [35.0, 90.0, 60.0];
+    }
+    if low.contains("claude") {
+        let h = fnv1a_hash(&low);
+        let l = 58.0 + ((h % 5) as f32) * 5.5;
+        return [15.0, 66.0, l];
+    }
+    // Deterministic high-contrast hue for any brand-new unknown model
+    let h = fnv1a_hash(&low);
+    let hue = ((h % 360) as f32 * 137.508) % 360.0;
+    [hue, 78.0, 62.0]
 }
 
 fn parse_ts(s: &str) -> Option<DateTime<Local>> {
@@ -142,7 +403,6 @@ fn scan_claude(path: &Path, sub: bool, sig: (u64, u64)) -> FileCacheEntry {
     let mut title: Option<String> = None;
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
-    let mut last_model: Option<String> = None;
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     if let Ok(file) = File::open(path) {
@@ -179,19 +439,10 @@ fn scan_claude(path: &Path, sub: bool, sig: (u64, u64)) -> FileCacheEntry {
             if !matches!(t, "user" | "assistant" | "attachment" | "system") {
                 continue;
             }
-            if !sub
-                && obj
-                    .get("isSidechain")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            {
+            if !sub && obj.get("isSidechain").and_then(|v| v.as_bool()).unwrap_or(false) {
                 continue;
             }
-            let q = match obj
-                .get("timestamp")
-                .and_then(|v| v.as_str())
-                .and_then(parse_ts)
-            {
+            let q = match obj.get("timestamp").and_then(|v| v.as_str()).and_then(parse_ts) {
                 Some(dt) => dt,
                 None => continue,
             };
@@ -230,9 +481,6 @@ fn scan_claude(path: &Path, sub: bool, sig: (u64, u64)) -> FileCacheEntry {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     if model != "<synthetic>" {
-                        if model != "unknown" {
-                            last_model = Some(model.to_string());
-                        }
                         if let Some(u) = m.get("usage").and_then(|v| v.as_object()) {
                             let v = [
                                 u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -287,7 +535,7 @@ fn scan_claude(path: &Path, sub: bool, sig: (u64, u64)) -> FileCacheEntry {
         title,
         first,
         last,
-        last_model,
+        last_model: None,
         days,
         hours,
         slots,
@@ -342,7 +590,6 @@ fn scan_ag(
         }
     }
 
-    // Only parse complete newline-terminated lines so concurrent live writes are never double-counted
     let nl_pos = raw.iter().rposition(|&b| b == b'\n');
     let chunk: &[u8] = match nl_pos {
         Some(pos) => {
@@ -356,6 +603,7 @@ fn scan_ag(
         if bline.is_empty() {
             continue;
         }
+        // Fast byte skip for tool-output GENERIC lines without token counts
         if contains_bytes(bline, b"\"GENERIC\"")
             && !contains_bytes(bline, b"\"input_tokens\"")
             && !contains_bytes(bline, b"\"output_tokens\"")
@@ -411,9 +659,7 @@ fn scan_ag(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
         if let Some(rm) = raw_m {
-            if rm != "MODEL_PLACEHOLDER_M535" {
-                entry.last_model = Some(rm.to_string());
-            }
+            entry.last_model = Some(rm.to_string());
         }
 
         let has_tok = obj.get("input_tokens").and_then(|v| v.as_u64()).is_some()
@@ -568,6 +814,263 @@ fn collect_ag_files(
     }
 }
 
+
+fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
+    let mut days: HashMap<String, DayRec> = HashMap::new();
+    let mut hours: HashMap<String, HourRec> = HashMap::new();
+    let mut slots: HashMap<i64, u64> = HashMap::new();
+    let mut title: Option<String> = None;
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    let mut last_model: Option<String> = None;
+    let mut sub = false;
+    let mut is_live = false;
+
+    if let Ok(txt) = fs::read_to_string(path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+            let rec = val.get("record");
+            let id_obj = rec.and_then(|r| r.get("identity"));
+            let rows = rec.and_then(|r| r.get("rows"));
+
+            let created_ms = id_obj
+                .and_then(|o| o.get("createdAt"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let last_msg_ms = rows
+                .and_then(|r| r.get("timeContext"))
+                .and_then(|o| o.get("val"))
+                .and_then(|o| o.get("lastMessageTime"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    rows.and_then(|r| r.get("sessionListMetadata"))
+                        .and_then(|o| o.get("val"))
+                        .and_then(|o| o.get("lastPromptAt"))
+                        .and_then(|v| v.as_i64())
+                })
+                .unwrap_or(created_ms);
+
+            let first_sec = if created_ms > 1_000_000_000_000 {
+                created_ms / 1000
+            } else {
+                created_ms
+            };
+            let last_sec = if last_msg_ms > 1_000_000_000_000 {
+                last_msg_ms / 1000
+            } else if last_msg_ms > 0 {
+                last_msg_ms
+            } else {
+                first_sec
+            };
+
+            if let Some(sub_val) = rows
+                .and_then(|r| r.get("subagent"))
+                .and_then(|o| o.get("val"))
+                .and_then(|v| v.as_object())
+            {
+                if !sub_val.is_empty() {
+                    sub = true;
+                }
+            }
+
+            let raw_title = rows
+                .and_then(|r| r.get("title"))
+                .and_then(|o| o.get("val"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    rows.and_then(|r| r.get("titleSnapshot"))
+                        .and_then(|o| o.get("val"))
+                        .and_then(|o| o.get("title"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    rows.and_then(|r| r.get("turnOutline"))
+                        .and_then(|o| o.get("val"))
+                        .and_then(|o| o.get("turns"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|t| t.get("prompt"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(rt) = raw_title {
+                let clean: String = rt.trim().replace('\n', " ").chars().take(52).collect();
+                if !clean.is_empty() {
+                    title = Some(format!("[DSH] {}", clean));
+                }
+            }
+            if title.is_none() {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("session");
+                let short: String = stem.trim_start_matches("session-").chars().take(8).collect();
+                title = Some(format!("[DSH] {}", short));
+            }
+
+            let model = rows
+                .and_then(|r| r.get("modelSelection"))
+                .and_then(|o| o.get("val"))
+                .and_then(|o| o.get("lastUsed"))
+                .and_then(|o| o.get("model"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("deepseek-flash")
+                .to_string();
+            last_model = Some(model.clone());
+
+            let totals = rows
+                .and_then(|r| r.get("tokenUsage"))
+                .and_then(|o| o.get("val"))
+                .and_then(|o| o.get("totals"));
+            let v = [
+                totals
+                    .and_then(|o| o.get("uncachedInputTokens"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                totals
+                    .and_then(|o| o.get("outputTokens"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                totals
+                    .and_then(|o| o.get("cacheReadTokens"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                totals
+                    .and_then(|o| o.get("cacheWriteTokens"))
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+            ];
+            let tt: u64 = v.iter().sum();
+
+            let sstats = rows
+                .and_then(|r| r.get("sessionStats"))
+                .and_then(|o| o.get("val"));
+            let turns = sstats
+                .and_then(|o| o.get("turns"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let steps = sstats
+                .and_then(|o| o.get("steps"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let open_step = sstats
+                .and_then(|o| o.get("openStep"))
+                .map(|x| !x.is_null())
+                .unwrap_or(false);
+            let open_turn = rows
+                .and_then(|r| r.get("turnBoundary"))
+                .and_then(|o| o.get("val"))
+                .and_then(|o| o.get("openTurnStartSeq"))
+                .map(|x| !x.is_null())
+                .unwrap_or(false);
+            let now_sec = Utc::now().timestamp();
+            if (open_step || open_turn) && last_sec > 0 && (now_sec - last_sec).abs() < 600 {
+                is_live = true;
+            }
+
+            if tt > 0 || turns > 0 {
+                let anchor_sec = if last_sec > 0 { last_sec } else { first_sec };
+                if anchor_sec > 0 {
+                    first = Some(if first_sec > 0 { first_sec } else { anchor_sec });
+                    last = Some(anchor_sec);
+                    if let Some(dt) = DateTime::from_timestamp(anchor_sec, 0) {
+                        let q = dt.with_timezone(&Local);
+                        let d = q.format("%Y-%m-%d").to_string();
+                        let hr = q.hour() as usize;
+                        let hk = format!("{} {:02}", d, hr);
+                        let day_rec = days.entry(d).or_default();
+                        if !sub {
+                            day_rec.s += 1;
+                            day_rec.h[hr] += 1;
+                            let msgs = (turns * 2).max(1);
+                            day_rec.m += msgs;
+                            hours.entry(hk.clone()).or_default().m += msgs;
+                        }
+                        day_rec.t += steps;
+                        if tt > 0 {
+                            day_rec.tok += tt;
+                            *day_rec.bm.entry(model.clone()).or_insert(0) += tt;
+                            let eu = day_rec.u.entry(model.clone()).or_insert([0; 4]);
+                            for i in 0..4 {
+                                eu[i] += v[i];
+                            }
+                            let hrec = hours.entry(hk).or_default();
+                            *hrec.bm.entry(model.clone()).or_insert(0) += tt;
+                            if let Some(pr) = get_price(&model) {
+                                let cost = (v[0] as f64 * pr[0]
+                                    + v[1] as f64 * pr[1]
+                                    + v[2] as f64 * pr[2]
+                                    + v[3] as f64 * pr[3])
+                                    / 1e6;
+                                let sv = v[2] as f64 * (pr[0] - pr[2]) / 1e6;
+                                day_rec.c += cost;
+                                day_rec.sv += sv;
+                                *day_rec.cm.entry(model.clone()).or_insert(0.0) += cost;
+                                *hrec.cm.entry(model.clone()).or_insert(0.0) += cost;
+                            }
+                        }
+                        if !sub {
+                            let s0 = first.unwrap_or(anchor_sec).div_euclid(600);
+                            let s1 = anchor_sec.div_euclid(600);
+                            if s1 >= s0 && (s1 - s0) <= 6 {
+                                for k in s0..=s1 {
+                                    *slots.entry(k).or_insert(0) += 1;
+                                }
+                            } else {
+                                *slots.entry(s0).or_insert(0) += 1;
+                                *slots.entry(s1).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        FileCacheEntry {
+            src: "dsh".to_string(),
+            sub,
+            sig,
+            offset: sig.1,
+            title,
+            first,
+            last,
+            last_model,
+            days,
+            hours,
+            slots,
+        },
+        is_live,
+    )
+}
+
+fn collect_dsh_files(dsh_root: &Path, items: &mut Vec<WorkItem>) {
+    let rd = match fs::read_dir(dsh_root) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json") {
+            if let Some(sig) = file_sig(&p) {
+                items.push(WorkItem {
+                    path_str: p.to_string_lossy().into_owned(),
+                    path: p,
+                    src: "dsh",
+                    sub: false,
+                    title: None,
+                    running: false,
+                    sig,
+                });
+            }
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct OutDay {
     d: String,
@@ -593,12 +1096,11 @@ struct OutLane {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct OutTopChat {
     t: String,
     src: String,
     tok: u64,
-    today_tok: u64,
+    todayTok: u64,
     m: String,
     live: bool,
 }
@@ -610,39 +1112,101 @@ struct OutRecord {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct OutPayload {
     today: String,
     computed: String,
     ts: i64,
     engine: String,
-    rust_ms: u128,
+    rustMs: u128,
     rescanned: usize,
     files: usize,
     changed: bool,
     days: Vec<OutDay>,
     todayh: Vec<HourRec>,
     lanes: Vec<OutLane>,
-    today_conc: Vec<u64>,
-    now_idx: i64,
+    todayConc: Vec<u64>,
+    nowIdx: i64,
     running: u64,
     record: OutRecord,
-    longest_h: f64,
-    active_h: f64,
+    longestH: f64,
+    activeH: f64,
     agents: u64,
-    src_tok: HashMap<String, u64>,
-    src_today_tok: HashMap<String, u64>,
-    top_chats: Vec<OutTopChat>,
+    srcTok: HashMap<String, u64>,
+    srcTodayTok: HashMap<String, u64>,
+    topChats: Vec<OutTopChat>,
+    modelCatalog: BTreeMap<String, ModelMeta>,
+    newModels: Vec<String>,
+    health: HealthCheck,
 }
 
-fn local_day_start_timestamp(now: DateTime<Local>) -> i64 {
-    let naive = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&naive).latest())
-        .map(|dt| dt.timestamp())
-        .unwrap_or_else(|| now.timestamp())
+
+fn dedup_key(src: &str, path_str: &str) -> String {
+    let norm = path_str.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if src == "ag" {
+        if let Some(idx) = parts.iter().position(|&s| s.eq_ignore_ascii_case(".system_generated")) {
+            if idx > 0 {
+                return format!("ag:{}", parts[idx - 1].to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(fname) = parts.last() {
+        return format!("{}:{}", src, fname.to_ascii_lowercase());
+    }
+    format!("{}:{}", src, norm.to_ascii_lowercase())
+}
+
+fn ag_cid_from_path(path_str: &str) -> Option<String> {
+    let norm = path_str.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let idx = parts.iter().position(|&s| s.eq_ignore_ascii_case(".system_generated"))?;
+    if idx > 0 {
+        Some(parts[idx - 1].to_string())
+    } else {
+        None
+    }
+}
+
+fn entry_total_tok(e: &FileCacheEntry) -> u64 {
+    e.days.values().map(|d| d.tok).sum()
+}
+
+fn tag_title(title: Option<String>, tag: &str) -> Option<String> {
+    if tag.is_empty() {
+        return title;
+    }
+    let t = title.unwrap_or_else(|| "Untitled chat".to_string());
+    if t.starts_with(tag) {
+        Some(t)
+    } else {
+        Some(format!("{} {}", tag, t))
+    }
+}
+
+fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let tmp = format!("{}.{}.tmp", path, std::process::id());
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+    } // drop handle BEFORE rename on Windows!
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(35 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "atomic rename failed")))
 }
 
 fn main() {
@@ -653,15 +1217,25 @@ fn main() {
     let mut ag_meta_path = String::new();
     let mut cache_path = String::new();
     let mut out_json = String::new();
+    let mut merge_cache_path = String::new();
+    let mut merge_meta_path = String::new();
+    let mut merge_tag = "[PEER]".to_string();
+    let mut dsh_root = String::new();
+    let mut model_reg_path = String::new();
 
     let mut i = 1;
     while i + 1 < args.len() {
         match args[i].as_str() {
             "--claude-root" => claude_root = args[i + 1].clone(),
             "--ag-root" => ag_root = args[i + 1].clone(),
+            "--dsh-root" => dsh_root = args[i + 1].clone(),
             "--ag-meta" => ag_meta_path = args[i + 1].clone(),
             "--cache" => cache_path = args[i + 1].clone(),
             "--out-json" => out_json = args[i + 1].clone(),
+            "--merge-cache" => merge_cache_path = args[i + 1].clone(),
+            "--merge-meta" => merge_meta_path = args[i + 1].clone(),
+            "--merge-tag" => merge_tag = args[i + 1].clone(),
+            "--model-registry" => model_reg_path = args[i + 1].clone(),
             _ => {}
         }
         i += 2;
@@ -677,11 +1251,20 @@ fn main() {
     };
 
     let old_cache: DiskCache = if !cache_path.is_empty() {
-        fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<DiskCache>(&s).ok())
-            .filter(|c| c.version == CACHE_VERSION)
-            .unwrap_or_default()
+        match fs::read_to_string(&cache_path) {
+            Ok(txt) => match serde_json::from_str::<DiskCache>(&txt) {
+                Ok(c) if c.version == CACHE_VERSION => c,
+                Ok(c) => {
+                    eprintln!("WARN: cache version mismatch ({} != {}) in {}", c.version, CACHE_VERSION, cache_path);
+                    DiskCache::default()
+                }
+                Err(e) => {
+                    eprintln!("WARN: corrupt cache {}: {}", cache_path, e);
+                    DiskCache::default()
+                }
+            },
+            Err(_) => DiskCache::default(),
+        }
     } else {
         DiskCache::default()
     };
@@ -693,6 +1276,9 @@ fn main() {
     if !ag_root.is_empty() {
         collect_ag_files(Path::new(&ag_root), &ag_meta, &mut work);
     }
+    if !dsh_root.is_empty() {
+        collect_dsh_files(Path::new(&dsh_root), &mut work);
+    }
 
     let mut ag_running_paths: HashSet<String> = HashSet::new();
     for w in &work {
@@ -701,59 +1287,159 @@ fn main() {
         }
     }
 
-    let results: Vec<(String, FileCacheEntry, bool)> = work
+    // Parallel scan across CPU cores via rayon!
+    let results: Vec<(String, FileCacheEntry, bool, bool)> = work
         .par_iter()
         .map(|w| {
             let prev = old_cache.files.get(&w.path_str);
             if let Some(p) = prev {
-                if p.sig == w.sig && p.sub == w.sub {
+                if p.sig == w.sig && (w.src == "dsh" || p.sub == w.sub) {
                     let mut keep = p.clone();
                     if w.src == "ag" && w.title.is_some() {
                         keep.title = w.title.clone();
                     }
-                    return (w.path_str.clone(), keep, false);
+                    return (w.path_str.clone(), keep, false, false);
                 }
             }
-            let entry = if w.src == "claude" {
-                scan_claude(&w.path, w.sub, w.sig)
+            if w.src == "claude" {
+                (w.path_str.clone(), scan_claude(&w.path, w.sub, w.sig), true, false)
+            } else if w.src == "dsh" {
+                let (e, live) = scan_dsh(&w.path, w.sig);
+                (w.path_str.clone(), e, true, live)
             } else {
-                scan_ag(&w.path, w.sub, w.title.clone(), w.sig, prev)
-            };
-            (w.path_str.clone(), entry, true)
+                (w.path_str.clone(), scan_ag(&w.path, w.sub, w.title.clone(), w.sig, prev), true, false)
+            }
         })
         .collect();
 
     let mut rescanned = 0usize;
     let mut fresh_files: HashMap<String, FileCacheEntry> = HashMap::with_capacity(results.len());
-    for (k, v, did_scan) in results {
+    for (k, v, did_scan, dsh_live) in results {
         if did_scan {
             rescanned += 1;
+        }
+        if dsh_live && !v.sub {
+            ag_running_paths.insert(k.clone());
         }
         fresh_files.insert(k, v);
     }
     let changed = rescanned > 0 || fresh_files.len() != old_cache.files.len();
 
+    // Persist cache atomically only if changed (minimizes SSD writes)
     if changed && !cache_path.is_empty() {
-        if let Some(parent) = Path::new(&cache_path).parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let disk = DiskCache {
             version: CACHE_VERSION,
             files: fresh_files.clone(),
         };
-        let tmp = format!("{}.tmp", cache_path);
-        if let Ok(mut f) = File::create(&tmp) {
-            if serde_json::to_writer(&mut f, &disk).is_ok() {
-                let _ = f.flush();
-                let _ = fs::rename(&tmp, &cache_path);
+        match serde_json::to_vec(&disk) {
+            Ok(bytes) => {
+                if let Err(e) = write_atomic(&cache_path, &bytes) {
+                    eprintln!("WARN: failed to write cache {}: {}", cache_path, e);
+                }
+            }
+            Err(e) => eprintln!("WARN: failed to serialize cache: {}", e),
+        }
+    }
+
+    // Build deduplicated multi-machine file view (local fresh_files + optional remote --merge-cache)
+    let mut merged_files: HashMap<String, FileCacheEntry> = HashMap::with_capacity(fresh_files.len() + 64);
+    let mut key_to_path: HashMap<String, String> = HashMap::with_capacity(fresh_files.len() + 64);
+    for (p, r) in &fresh_files {
+        let dk = dedup_key(&r.src, p);
+        key_to_path.insert(dk, p.clone());
+        merged_files.insert(p.clone(), r.clone());
+    }
+
+    if !merge_cache_path.is_empty() {
+        let merge_meta: HashMap<String, AgMetaItem> = if !merge_meta_path.is_empty() {
+            fs::read_to_string(&merge_meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let parsed_rcache = match fs::read_to_string(&merge_cache_path) {
+            Ok(txt) => match serde_json::from_str::<DiskCache>(&txt) {
+                Ok(c) if c.version == CACHE_VERSION => Some(c),
+                Ok(c) => {
+                    eprintln!("WARN: merge_cache version mismatch ({} != {})", c.version, CACHE_VERSION);
+                    None
+                }
+                Err(e) => {
+                    eprintln!("WARN: corrupt merge_cache {}: {}", merge_cache_path, e);
+                    None
+                }
+            },
+            Err(e) => {
+                eprintln!("WARN: unreadable merge_cache {}: {}", merge_cache_path, e);
+                None
+            }
+        };
+        if let Some(rcache) = parsed_rcache {
+            for (rpath, mut rentry) in rcache.files {
+                let mut is_running = false;
+                if rentry.src == "ag" {
+                    if let Some(cid) = ag_cid_from_path(&rpath) {
+                        if let Some(m) = merge_meta.get(&cid) {
+                            if let Some(sub_flag) = m.sub {
+                                rentry.sub = sub_flag;
+                            }
+                            if let Some(ref mt) = m.title {
+                                if !mt.trim().is_empty() {
+                                    rentry.title = Some(mt.clone());
+                                }
+                            }
+                            if m.running.unwrap_or(false) && !rentry.sub {
+                                is_running = true;
+                            }
+                        }
+                    }
+                }
+                let dk = dedup_key(&rentry.src, &rpath);
+                let rkey = format!("remote::{}", rpath);
+                if let Some(existing_path) = key_to_path.get(&dk).cloned() {
+                    let take_remote = merged_files
+                        .get(&existing_path)
+                        .map(|loc| {
+                            rentry.sig.1 > loc.sig.1
+                                || (rentry.sig.1 == loc.sig.1
+                                    && entry_total_tok(&rentry) > entry_total_tok(loc))
+                        })
+                        .unwrap_or(true);
+                    if take_remote {
+                        merged_files.remove(&existing_path);
+                        ag_running_paths.remove(&existing_path);
+                        rentry.title = tag_title(rentry.title, &merge_tag);
+                        if is_running {
+                            ag_running_paths.insert(rkey.clone());
+                        }
+                        key_to_path.insert(dk, rkey.clone());
+                        merged_files.insert(rkey, rentry);
+                    } else if is_running {
+                        ag_running_paths.insert(existing_path);
+                    }
+                } else {
+                    rentry.title = tag_title(rentry.title, &merge_tag);
+                    if is_running {
+                        ag_running_paths.insert(rkey.clone());
+                    }
+                    key_to_path.insert(dk, rkey.clone());
+                    merged_files.insert(rkey, rentry);
+                }
             }
         }
     }
 
-    let now_utc = Utc::now();
     let now = Local::now();
     let today = now.format("%Y-%m-%d").to_string();
-    let t_start = local_day_start_timestamp(now).div_euclid(600);
+    let t_start_naive = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
+    let t_start = Local
+        .from_local_datetime(&t_start_naive)
+        .earliest()
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| now.timestamp())
+        .div_euclid(600);
     let nowslot = now.timestamp().div_euclid(600);
 
     let mut days_map: BTreeMap<String, (DayRec, HashMap<String, u64>)> = BTreeMap::new();
@@ -766,12 +1452,115 @@ fn main() {
     let mut running: u64 = 0;
     let mut src_tok: HashMap<String, u64> = HashMap::new();
     src_tok.insert("ag".to_string(), 0);
+    src_tok.insert("dsh".to_string(), 0);
     src_tok.insert("claude".to_string(), 0);
     let mut src_today_tok: HashMap<String, u64> = HashMap::new();
     src_today_tok.insert("ag".to_string(), 0);
+    src_today_tok.insert("dsh".to_string(), 0);
     src_today_tok.insert("claude".to_string(), 0);
 
-    for (p, r) in &fresh_files {
+    // Load persistent auto-model registry (detects any brand-new model & auto-improves pricing/colors/names!)
+    let mut reg: ModelRegistry = if !model_reg_path.is_empty() {
+        fs::read_to_string(&model_reg_path)
+            .ok()
+            .and_then(|txt| serde_json::from_str::<ModelRegistry>(&txt).ok())
+            .unwrap_or_else(|| ModelRegistry { version: 1, models: BTreeMap::new() })
+    } else {
+        ModelRegistry { version: 1, models: BTreeMap::new() }
+    };
+    if reg.version == 0 {
+        reg.version = 1;
+    }
+    let mut reg_dirty = false;
+    let mut newly_detected_now: Vec<String> = Vec::new();
+    let mut model_totals: HashMap<String, (u64, String)> = HashMap::new();
+
+    // First quick pass: discover ALL models across local + merged peer & compute HealthCheck
+    let mut health = HealthCheck::default();
+    for (p, r) in &merged_files {
+        let is_remote = p.starts_with("remote::");
+        if is_remote {
+            health.peer_merged = true;
+        }
+        let file_tok: u64 = r.days.values().map(|x| x.tok).sum();
+        match (is_remote, r.src.as_str()) {
+            (false, "ag") => { health.local_ag += 1; health.local_ag_tok += file_tok; }
+            (true, "ag") => { health.peer_ag += 1; health.peer_ag_tok += file_tok; }
+            (false, "dsh") => { health.local_dsh += 1; health.local_dsh_tok += file_tok; }
+            (true, "dsh") => { health.peer_dsh += 1; health.peer_dsh_tok += file_tok; }
+            (false, "claude") => { health.local_claude += 1; }
+            (true, "claude") => { health.peer_claude += 1; }
+            _ => {}
+        }
+        for x in r.days.values() {
+            for (m, &tok) in &x.bm {
+                if tok == 0 { continue; }
+                let e = model_totals.entry(m.clone()).or_insert((0, r.src.clone()));
+                e.0 += tok;
+            }
+        }
+    }
+
+    for (m, (mtok, fsrc)) in &model_totals {
+        let src = infer_model_source(m, fsrc);
+        let pr = get_price(m).unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        if let Some(existing) = reg.models.get_mut(m) {
+            let pretty = auto_pretty_name(m, &src);
+            if existing.name != pretty {
+                existing.name = pretty;
+                reg_dirty = true;
+            }
+            if existing.total_tok != *mtok {
+                existing.total_tok = *mtok;
+                reg_dirty = true;
+            }
+            if existing.price == [0.0, 0.0, 0.0, 0.0] && pr != [0.0, 0.0, 0.0, 0.0] {
+                existing.price = pr;
+                reg_dirty = true;
+            }
+        } else {
+            let auto_flag = !is_builtin_known_model(m);
+            let meta = ModelMeta {
+                id: m.clone(),
+                name: auto_pretty_name(m, &src),
+                source: src.clone(),
+                price: pr,
+                hsl: infer_hsl(m, &src),
+                first_seen: today.clone(),
+                auto_detected: auto_flag,
+                total_tok: *mtok,
+            };
+            if auto_flag {
+                eprintln!("NEW_MODEL_DETECTED: {} -> {} ({})", meta.id, meta.name, meta.source);
+                newly_detected_now.push(meta.name.clone());
+            }
+            reg.models.insert(m.clone(), meta);
+            reg_dirty = true;
+        }
+    }
+
+    if reg_dirty && !model_reg_path.is_empty() {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&reg) {
+            let _ = write_atomic(&model_reg_path, &bytes);
+        }
+    }
+
+    let recent_cutoff = (now - chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+    let mut new_models_list: Vec<String> = reg
+        .models
+        .values()
+        .filter(|m| m.auto_detected && m.first_seen >= recent_cutoff && m.total_tok > 0)
+        .map(|m| m.name.clone())
+        .collect();
+    for nm in newly_detected_now {
+        if !new_models_list.contains(&nm) {
+            new_models_list.push(nm);
+        }
+    }
+    health.total_models = reg.models.len();
+    health.auto_models = reg.models.values().filter(|m| m.auto_detected).count();
+
+    for (p, r) in &merged_files {
         if r.sub {
             agents += 1;
         }
@@ -789,8 +1578,33 @@ fn main() {
             dr.m += x.m;
             dr.t += x.t;
             dr.tok += x.tok;
-            dr.c += x.c;
-            dr.sv += x.sv;
+            let mut extra_c = 0.0f64;
+            let mut extra_sv = 0.0f64;
+            for (m, v) in &x.u {
+                let eu = dr.u.entry(m.clone()).or_insert([0; 4]);
+                for k in 0..4 {
+                    eu[k] += v[k];
+                }
+                let already_priced = x.cm.get(m).copied().unwrap_or(0.0) > 0.0;
+                if !already_priced && !m.starts_with("local:") {
+                    if let Some(meta) = reg.models.get(m) {
+                        let pr = meta.price;
+                        if pr[0] > 0.0 || pr[1] > 0.0 {
+                            let c = (v[0] as f64 * pr[0]
+                                + v[1] as f64 * pr[1]
+                                + v[2] as f64 * pr[2]
+                                + v[3] as f64 * pr[3])
+                                / 1e6;
+                            let sv = (v[2] as f64 * (pr[0] - pr[2])).max(0.0) / 1e6;
+                            extra_c += c;
+                            extra_sv += sv;
+                            *dr.cm.entry(m.clone()).or_insert(0.0) += c;
+                        }
+                    }
+                }
+            }
+            dr.c += x.c + extra_c;
+            dr.sv += x.sv + extra_sv;
             *dsrc.entry(r.src.clone()).or_insert(0) += x.tok;
             *src_tok.entry(r.src.clone()).or_insert(0) += x.tok;
             if d == &today {
@@ -801,12 +1615,6 @@ fn main() {
             }
             for (m, v) in &x.bm {
                 *dr.bm.entry(m.clone()).or_insert(0) += v;
-            }
-            for (m, v) in &x.u {
-                let eu = dr.u.entry(m.clone()).or_insert([0; 4]);
-                for k in 0..4 {
-                    eu[k] += v[k];
-                }
             }
             for k in 0..24 {
                 dr.h[k] += x.h[k];
@@ -850,9 +1658,7 @@ fn main() {
             if !act.is_empty() {
                 act.sort_unstable();
                 lanes.push(OutLane {
-                    t: r.title
-                        .clone()
-                        .unwrap_or_else(|| "Untitled session".to_string()),
+                    t: r.title.clone().unwrap_or_else(|| "Untitled chat".to_string()),
                     s: act,
                     src: r.src.clone(),
                 });
@@ -860,14 +1666,12 @@ fn main() {
             if is_live {
                 running += 1;
             }
-            if chat_all_tok > 0 {
+            if chat_today_tok > 0 || ((r.src == "ag" || r.src == "dsh") && chat_all_tok > 4_000_000) {
                 top_chats.push(OutTopChat {
-                    t: r.title
-                        .clone()
-                        .unwrap_or_else(|| "Untitled session".to_string()),
+                    t: r.title.clone().unwrap_or_else(|| "Untitled chat".to_string()),
                     src: r.src.clone(),
                     tok: chat_all_tok,
-                    today_tok: chat_today_tok,
+                    todayTok: chat_today_tok,
                     m: r.last_model.clone().unwrap_or_default(),
                     live: is_live,
                 });
@@ -876,8 +1680,8 @@ fn main() {
     }
 
     lanes.sort_by_key(|l| l.s.first().copied().unwrap_or(0));
-    top_chats.sort_by(|a, b| b.today_tok.cmp(&a.today_tok).then(b.tok.cmp(&a.tok)));
-    top_chats.truncate(8);
+    top_chats.sort_by(|a, b| b.todayTok.cmp(&a.todayTok).then(b.tok.cmp(&a.tok)));
+    top_chats.truncate(14);
 
     let mut maxpar: HashMap<String, u64> = HashMap::new();
     let mut best_slot = nowslot;
@@ -933,35 +1737,36 @@ fn main() {
     let payload = OutPayload {
         today,
         computed: now.format("%Y-%m-%d %H:%M:%S").to_string(),
-        ts: now_utc.timestamp(),
+        ts: now.timestamp(),
         engine: "rust+py".to_string(),
-        rust_ms: t0.elapsed().as_millis(),
+        rustMs: t0.elapsed().as_millis(),
         rescanned,
-        files: fresh_files.len(),
+        files: merged_files.len(),
         changed,
         days: out_days,
         todayh,
         lanes,
-        today_conc,
-        now_idx: nowslot - t_start,
+        todayConc: today_conc,
+        nowIdx: nowslot - t_start,
         running,
         record: OutRecord {
             n: best_n,
             at: best_at,
         },
-        longest_h: (longest / 360.0).round() / 10.0,
-        active_h: ((slot_sess.len() as f64) / 0.6).round() / 10.0,
+        longestH: (longest / 360.0).round() / 10.0,
+        activeH: ((slot_sess.len() as f64) / 0.6).round() / 10.0,
         agents,
-        src_tok,
-        src_today_tok,
-        top_chats,
+        srcTok: src_tok,
+        srcTodayTok: src_today_tok,
+        topChats: top_chats,
+        modelCatalog: reg.models,
+        newModels: new_models_list,
+        health,
     };
 
     let json_bytes = serde_json::to_vec(&payload).expect("serialize payload");
     if !out_json.is_empty() {
-        let tmp = format!("{}.tmp", out_json);
-        fs::write(&tmp, &json_bytes).expect("write out_json");
-        fs::rename(&tmp, &out_json).expect("rename out_json");
+        write_atomic(&out_json, &json_bytes).expect("write out_json atomically");
     } else {
         let _ = std::io::stdout().write_all(&json_bytes);
     }

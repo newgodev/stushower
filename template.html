@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>stushower — Claude Code &amp; Antigravity Stats</title>
+    <title>stushower — Claude Code, Antigravity &amp; DSH Stats</title>
     <style>
       :root {
         color-scheme: dark;
@@ -506,6 +506,7 @@
         <div class="seg" id="sources">
           <button data-src="all" class="on">All</button
           ><button data-src="ag">Antigravity</button
+          ><button data-src="dsh">DSH</button
           ><button data-src="claude">Claude</button>
         </div>
         <span class="pill-r" id="rightNote">100% local</span>
@@ -538,7 +539,7 @@
         for (const p of h) {
           if (["overview", "models", "parallel"].includes(p)) tab = p;
           if (["all", "30d", "7d", "today"].includes(p)) range = p;
-          if (["ag", "claude"].includes(p)) srcFilter = p;
+          if (["ag", "dsh", "claude"].includes(p)) srcFilter = p;
           if (["tokens", "usd"].includes(p)) unit = p;
           if (p.startsWith("cur=")) forceCur = p.slice(4).toUpperCase();
         }
@@ -734,19 +735,33 @@
         "claude-opus-5-5-high": "Opus 5.5 (AG)",
         "claude-sonnet-5-5-high": "Sonnet 5.5 (AG)",
       };
+      function isDshModel(m) {
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.source) return cat.source === "dsh";
+        return m.startsWith("deepseek-") || m.includes("dsh");
+      }
       function isAgModel(m) {
-        return m.startsWith("gemini-") || m.endsWith("-high") || m.endsWith("-xhigh");
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.source) return cat.source === "ag";
+        return m.startsWith("gemini-") || m.startsWith("MODEL_PLACEHOLDER") || m.endsWith("-high") || m.endsWith("-xhigh");
       }
       function matchSrc(m) {
         if (srcFilter === "all") return true;
-        return srcFilter === "ag" ? isAgModel(m) : !isAgModel(m);
+        if (srcFilter === "dsh") return isDshModel(m);
+        if (srcFilter === "ag") return isAgModel(m);
+        return !isAgModel(m) && !isDshModel(m);
       }
       function mname(m) {
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.name) return cat.name;
         if (MNAME_MAP[m]) return MNAME_MAP[m];
+        if (m.startsWith("deepseek-")) {
+          return m.split("-").map((s) => (s === "deepseek" ? "DeepSeek" : s === "v4" ? "V4" : s.charAt(0).toUpperCase() + s.slice(1))).join(" ") + " (DSH)";
+        }
         if (m.startsWith("gemini-")) {
           return m
             .split("-")
-            .map((s) => (s === "xhigh" ? "(XH)" : s === "high" ? "(H)" : s.charAt(0).toUpperCase() + s.slice(1)))
+            .map((s) => (s === "xhigh" ? "(XH)" : s === "high" ? "(H)" : s === "medium" ? "(Med)" : s.charAt(0).toUpperCase() + s.slice(1)))
             .join(" ");
         }
         const x = m.replace(/^claude-/, "").split("-");
@@ -755,6 +770,13 @@
         return fam + (v.length ? " " + v.join(".") : "");
       }
       function mcolor(k, i) {
+        const cat = D && D.modelCatalog && D.modelCatalog[k];
+        if (cat && Array.isArray(cat.hsl) && cat.hsl.length === 3) {
+          return `hsl(${Math.round(cat.hsl[0])} ${Math.round(cat.hsl[1])}% ${Math.round(cat.hsl[2])}%)`;
+        }
+        if (k.startsWith("deepseek")) return k.includes("pro") ? "hsl(238 84% 68%)" : "hsl(217 91% 62%)";
+        if (k.includes("helium")) return "hsl(328 82% 65%)";
+        if (k.includes("orchestrator")) return "hsl(186 82% 56%)";
         if (k.includes("neon")) return k.includes("xhigh") ? "hsl(199 89% 58%)" : "hsl(199 85% 74%)";
         if (k.includes("carbon")) return "hsl(268 83% 68%)";
         if (k.includes("hydrogen")) return k.includes("tiered") ? "hsl(162 72% 48%)" : "hsl(174 72% 52%)";
