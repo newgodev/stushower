@@ -1,8 +1,8 @@
 use crate::model::{
-    compute_ranged, display_model_color, display_model_name, fmt_money_axis, fmt_num, fmt_sr,
-    fmt_sr_f64, fmt_usd_card, format_record_date, format_record_datetime, format_short_date,
-    fun_lines, hsl_to_color32, nice_ticks, parse_ymd, Currency, MergedData, RangedStats,
-    SrcFilter, Tab, TimeRange, UnitMode,
+    compute_ranged, discover_sources, display_model_color, display_model_name, fmt_money_axis,
+    fmt_num, fmt_sr, fmt_sr_f64, fmt_usd_card, format_record_date, format_record_datetime,
+    format_short_date, fun_lines, hsl_to_color32, nice_ticks, parse_ymd, source_hue_sat,
+    source_label, Currency, MergedData, RangedStats, Tab, TimeRange, UnitMode,
 };
 use crate::win_util::{is_pid_alive, save_pos, screen_size, write_atomic};
 use chrono::Datelike;
@@ -48,7 +48,7 @@ pub struct StatsApp {
     parent_pid: Option<u32>,
     tab: Tab,
     range: TimeRange,
-    src_filter: SrcFilter,
+    src_filter: String,
     unit: UnitMode,
     currency: Currency,
     show_all_models: bool,
@@ -58,6 +58,20 @@ pub struct StatsApp {
     last_saved_pos: Option<(i32, i32)>,
     last_pos_check: Instant,
     last_parent_check: Instant,
+    exe_path: Option<PathBuf>,
+    exe_sig: Option<(u128, u64)>,
+    last_exe_check: Instant,
+}
+
+fn file_sig_tuple(p: &std::path::Path) -> Option<(u128, u64)> {
+    let md = fs::metadata(p).ok()?;
+    let mt = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((mt, md.len()))
 }
 
 impl StatsApp {
@@ -82,13 +96,27 @@ impl StatsApp {
             .map(|p| p.currency)
             .unwrap_or(Currency::Usd);
 
+        let exe_path = std::env::current_exe().ok().map(|cur| {
+            // Canonical path (even if running exe was renamed to .exe.old during hot-deploy!)
+            let name = cur
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stushower-board.exe");
+            if let Some(stripped) = name.strip_suffix(".old") {
+                cur.with_file_name(stripped)
+            } else {
+                cur
+            }
+        });
+        let exe_sig = exe_path.as_deref().and_then(file_sig_tuple);
+
         Self {
             base_dir,
             shared,
             parent_pid,
             tab: Tab::Overview,
             range: TimeRange::All,
-            src_filter: SrcFilter::All,
+            src_filter: "all".to_string(),
             unit: UnitMode::Tokens,
             currency,
             show_all_models: false,
@@ -98,6 +126,9 @@ impl StatsApp {
             last_saved_pos: None,
             last_pos_check: Instant::now(),
             last_parent_check: Instant::now(),
+            exe_path,
+            exe_sig,
+            last_exe_check: Instant::now(),
         }
     }
 
@@ -469,7 +500,7 @@ impl StatsApp {
     }
 
     fn draw_local_live_card(&self, ui: &mut egui::Ui, data: &MergedData) {
-        if self.src_filter != SrcFilter::All && self.src_filter != SrcFilter::Local {
+        if self.src_filter != "all" && self.src_filter != "local" {
             return;
         }
         let Some(l) = data.local.as_ref() else {
@@ -585,8 +616,8 @@ impl StatsApp {
             return;
         };
         let g_tok = data.base.src_tok.get("grok").copied().unwrap_or(0);
-        if self.src_filter != SrcFilter::Grok
-            && !(self.src_filter == SrcFilter::All && g_tok > 0 && !g.plan.is_empty())
+        if self.src_filter != "grok"
+            && !(self.src_filter == "all" && g_tok > 0 && !g.plan.is_empty())
         {
             return;
         }
@@ -650,6 +681,10 @@ impl StatsApp {
         let end = td + chrono::Duration::days(6 - wd_sun0);
         let st = end - chrono::Duration::days(181);
 
+        let all_srcs: Vec<String> = discover_sources(data)
+            .into_iter()
+            .filter(|s| s != "all")
+            .collect();
         let mut cells = Vec::with_capacity(182);
         let mut mx = 0u64;
         for i in 0..182i64 {
@@ -657,52 +692,30 @@ impl StatsApp {
             let k = dt.format("%Y-%m-%d").to_string();
             let dx = data.day_map.get(&k);
             let val = match dx {
-                Some(d) => match self.src_filter {
-                    SrcFilter::All => d.tok,
-                    SrcFilter::Ag => d.src.get("ag").copied().unwrap_or(0),
-                    SrcFilter::Dsh => d.src.get("dsh").copied().unwrap_or(0),
-                    SrcFilter::DeepAi => d.src.get("deepai").copied().unwrap_or(0),
-                    SrcFilter::Claude => d.src.get("claude").copied().unwrap_or(0),
-                    SrcFilter::Cursor => d.src.get("cursor").copied().unwrap_or(0),
-                    SrcFilter::Manus => d.src.get("manus").copied().unwrap_or(0),
-                    SrcFilter::Grok => d.src.get("grok").copied().unwrap_or(0),
-                    SrcFilter::Local => d.src.get("local").copied().unwrap_or(0),
-                },
+                Some(d) => {
+                    if self.src_filter == "all" {
+                        d.tok
+                    } else {
+                        d.src.get(&self.src_filter).copied().unwrap_or(0)
+                    }
+                }
                 None => 0,
             };
-            let dom: u8 = match self.src_filter {
-                SrcFilter::Claude => 0,
-                SrcFilter::Ag => 1,
-                SrcFilter::Local => 2,
-                SrcFilter::Dsh => 3,
-                SrcFilter::DeepAi => 4,
-                SrcFilter::Cursor => 5,
-                SrcFilter::Manus => 6,
-                SrcFilter::Grok => 7,
-                SrcFilter::All => {
-                    let cands: [(&str, u8); 8] = [
-                        ("local", 2),
-                        ("deepai", 4),
-                        ("dsh", 3),
-                        ("cursor", 5),
-                        ("manus", 6),
-                        ("grok", 7),
-                        ("ag", 1),
-                        ("claude", 0),
-                    ];
-                    let mut best_id = 0u8;
-                    let mut best_v = 0u64;
-                    if let Some(d) = dx {
-                        for (k, id) in cands {
-                            let sv = d.src.get(k).copied().unwrap_or(0);
-                            if sv > best_v {
-                                best_v = sv;
-                                best_id = id;
-                            }
+            let dom: String = if self.src_filter != "all" {
+                self.src_filter.clone()
+            } else {
+                let mut best_k = "claude".to_string();
+                let mut best_v = 0u64;
+                if let Some(d) = dx {
+                    for sk in &all_srcs {
+                        let sv = d.src.get(sk).copied().unwrap_or(0);
+                        if sv > best_v {
+                            best_v = sv;
+                            best_k = sk.clone();
                         }
                     }
-                    best_id
                 }
+                best_k
             };
             mx = mx.max(val);
             cells.push((dt, val, dom, dt > td));
@@ -720,7 +733,7 @@ impl StatsApp {
 
         for w in 0..26usize {
             for d in 0..7usize {
-                let (dt, val, dom, fut) = cells[w * 7 + d];
+                let (dt, val, ref dom, fut) = cells[w * 7 + d];
                 if fut {
                     continue;
                 }
@@ -733,16 +746,7 @@ impl StatsApp {
                     let t = ((val as f64) / (mx as f64)).sqrt();
                     let lvl = (t * 4.0).ceil().clamp(1.0, 4.0) as f32;
                     let light = 80.0 - lvl * 8.0;
-                    let (hue, sat) = match dom {
-                        2 => (145.0, 82.0),
-                        3 => (217.0, 91.0),
-                        4 => (172.0, 82.0),
-                        5 => (252.0, 84.0),
-                        6 => (336.0, 82.0),
-                        7 => (40.0, 94.0),
-                        1 => (199.0, 85.0),
-                        _ => (15.0, 63.0),
-                    };
+                    let (hue, sat) = source_hue_sat(dom);
                     hsl_to_color32(hue, sat, light)
                 };
                 painter.rect_filled(crect, CornerRadius::same(3), col);
@@ -768,17 +772,7 @@ impl StatsApp {
             .base
             .top_chats
             .iter()
-            .filter(|c| match self.src_filter {
-                SrcFilter::All => true,
-                SrcFilter::Ag => c.src == "ag",
-                SrcFilter::Dsh => c.src == "dsh",
-                SrcFilter::DeepAi => c.src == "deepai",
-                SrcFilter::Claude => c.src == "claude",
-                SrcFilter::Cursor => c.src == "cursor",
-                SrcFilter::Manus => c.src == "manus",
-                SrcFilter::Grok => c.src == "grok",
-                SrcFilter::Local => c.src == "local",
-            })
+            .filter(|c| self.src_filter == "all" || c.src == self.src_filter)
             .take(5)
             .collect();
         if tc.is_empty() {
@@ -844,27 +838,19 @@ impl StatsApp {
         } else {
             &data.base.src_tok
         };
-        let src_sum = [
-            ("AG", "ag"),
-            ("DSH", "dsh"),
-            ("DA", "deepai"),
-            ("Cl", "claude"),
-            ("Cur", "cursor"),
-            ("Man", "manus"),
-            ("Grk", "grok"),
-            ("Loc", "local"),
-        ]
-        .iter()
-        .filter_map(|(lbl, k)| {
-            let v = st.get(*k).copied().unwrap_or(0);
-            if v > 0 || *k == "ag" || *k == "dsh" || *k == "claude" {
-                Some(format!("{}:{}", lbl, fmt_sr(v)))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" · ");
+        let src_sum = discover_sources(data)
+            .into_iter()
+            .filter(|k| k != "all")
+            .filter_map(|k| {
+                let v = st.get(&k).copied().unwrap_or(0);
+                if v > 0 || k == "ag" || k == "dsh" || k == "deepai" || k == "claude" {
+                    Some(format!("{}:{}", source_label(&k), fmt_sr(v)))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(RichText::new(&src_sum).size(10.0).color(MUTED)).truncate())
                 .on_hover_text(&src_sum);
@@ -1246,17 +1232,7 @@ impl StatsApp {
                 .base
                 .lanes
                 .iter()
-                .filter(|l| match self.src_filter {
-                    SrcFilter::All => true,
-                    SrcFilter::Ag => l.src == "ag",
-                    SrcFilter::Dsh => l.src == "dsh",
-                    SrcFilter::DeepAi => l.src == "deepai",
-                    SrcFilter::Claude => l.src == "claude",
-                    SrcFilter::Cursor => l.src == "cursor",
-                    SrcFilter::Manus => l.src == "manus",
-                    SrcFilter::Grok => l.src == "grok",
-                    SrcFilter::Local => l.src == "local",
-                })
+                .filter(|l| self.src_filter == "all" || l.src == self.src_filter)
                 .collect();
             let label_w = 124.0;
             let gap_x = 8.0;
@@ -1316,16 +1292,8 @@ impl StatsApp {
             // Per-chat lanes
             for lane in &flanes {
                 ui.add_space(2.0);
-                let col = match lane.src.as_str() {
-                    "local" => hsl_to_color32(145.0, 82.0, 52.0),
-                    "deepai" => hsl_to_color32(172.0, 82.0, 52.0),
-                    "dsh" => hsl_to_color32(217.0, 91.0, 62.0),
-                    "cursor" => hsl_to_color32(252.0, 84.0, 68.0),
-                    "manus" => hsl_to_color32(336.0, 82.0, 64.0),
-                    "grok" => hsl_to_color32(40.0, 94.0, 58.0),
-                    "ag" => hsl_to_color32(199.0, 85.0, 58.0),
-                    _ => hsl_to_color32(15.0, 63.0, 64.0),
-                };
+                let (lh, ls) = source_hue_sat(&lane.src);
+                let col = hsl_to_color32(lh, ls, 58.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap_x;
                     ui.allocate_ui_with_layout(
@@ -1546,6 +1514,22 @@ impl eframe::App for StatsApp {
             }
         }
 
+        // Auto-reload seamlessly if a newer board binary was deployed on disk!
+        if self.last_exe_check.elapsed() >= Duration::from_secs(10) {
+            self.last_exe_check = Instant::now();
+            if let (Some(ref ep), Some(orig_sig)) = (&self.exe_path, self.exe_sig) {
+                if let Some(cur_sig) = file_sig_tuple(ep) {
+                    if cur_sig != orig_sig && cur_sig.1 > 100_000 {
+                        let args: Vec<String> = std::env::args().skip(1).collect();
+                        if std::process::Command::new(ep).args(&args).spawn().is_ok() {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         // Persist window position when dragged (debounced 0.8s)
         if self.last_pos_check.elapsed() >= Duration::from_millis(800) {
             self.last_pos_check = Instant::now();
@@ -1670,23 +1654,13 @@ impl eframe::App for StatsApp {
                                                 );
                                             });
 
-                                            // Row 2: Source filters (compact wrapped) + 1:1 Live clock
+                                            // Row 2: Auto-discovered source filters + 1:1 Live clock
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
-                                                let pills: [(&str, SrcFilter); 9] = [
-                                                    ("All", SrcFilter::All),
-                                                    ("AG", SrcFilter::Ag),
-                                                    ("DSH", SrcFilter::Dsh),
-                                                    ("DeepAI", SrcFilter::DeepAi),
-                                                    ("Claude", SrcFilter::Claude),
-                                                    ("Cursor", SrcFilter::Cursor),
-                                                    ("Manus", SrcFilter::Manus),
-                                                    ("Grok", SrcFilter::Grok),
-                                                    ("Local", SrcFilter::Local),
-                                                ];
-                                                for (lbl, flt) in pills {
-                                                    if Self::seg_button(ui, lbl, self.src_filter == flt, true) {
-                                                        self.src_filter = flt;
+                                                for sk in discover_sources(&data) {
+                                                    let lbl = source_label(&sk);
+                                                    if Self::seg_button(ui, &lbl, self.src_filter == sk, true) {
+                                                        self.src_filter = sk;
                                                     }
                                                 }
                                                 let (dr, _) = ui.allocate_exact_size(
@@ -1703,7 +1677,7 @@ impl eframe::App for StatsApp {
                                             });
 
                                             let ranged =
-                                                compute_ranged(&data, self.range, self.src_filter);
+                                                compute_ranged(&data, self.range, &self.src_filter);
                                             match self.tab {
                                                 Tab::Overview => {
                                                     self.draw_kpi_tiles(ui, &data, &ranged);

@@ -525,6 +525,18 @@
     <div class="tip" id="tip"></div>
     <script>
       let D = __DATA__;
+      const CUR_BUILD = "__BUILD__";
+      const SRC_ORDER = ["ag", "dsh", "deepai", "claude", "cursor", "manus", "grok"];
+      const SRC_LABELS = { all: "All", ag: "AG", dsh: "DSH", deepai: "DeepAI", claude: "Claude", cursor: "Cursor", manus: "Manus", grok: "Grok", local: "Local" };
+      function srcLabel(k) { return SRC_LABELS[k] || (k.charAt(0).toUpperCase() + k.slice(1)); }
+      function discoverSources() {
+        const found = new Set(SRC_ORDER);
+        for (const k of Object.keys((D && D.srcTok) || {})) if (k && k !== "all") found.add(k);
+        for (const k of Object.keys((D && D.srcTodayTok) || {})) if (k && k !== "all") found.add(k);
+        for (const meta of Object.values((D && D.modelCatalog) || {})) if (meta && meta.source) found.add(meta.source);
+        const extras = [...found].filter((k) => !SRC_ORDER.includes(k)).sort();
+        return ["all", ...SRC_ORDER, ...extras];
+      }
       const BOOKS = [
         ["The Little Prince", 22e3],
         ["Animal Farm", 39e3],
@@ -935,7 +947,10 @@
         if (s === "manus") return "336 82%";
         if (s === "grok") return "40 94%";
         if (s === "ag") return "199 85%";
-        return "15 63%";
+        if (s === "claude") return "15 63%";
+        let h = 0;
+        for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360;
+        return ((h * 137) % 360) + " 78%";
       }
       function heat() {
         const td = todayDate();
@@ -945,7 +960,7 @@
         st.setDate(end.getDate() - 181);
         const cells = [];
         let mx = 0;
-        const srcs = ["deepai", "dsh", "cursor", "manus", "grok", "ag", "claude"];
+        const srcs = discoverSources().filter((s) => s !== "all");
         for (let i = 0; i < 182; i++) {
           const dt = new Date(st);
           dt.setDate(st.getDate() + i);
@@ -1077,17 +1092,9 @@
         const tk = ticks(mx),
           top = tk[tk.length - 1] || 1;
         const st = (range === "today" ? D.srcTodayTok : D.srcTok) || {};
-        const srcStr = [
-          ["AG", "ag"],
-          ["DSH", "dsh"],
-          ["DeepAI", "deepai"],
-          ["Claude", "claude"],
-          ["Cursor", "cursor"],
-          ["Manus", "manus"],
-          ["Grok", "grok"],
-        ]
-          .filter(([, k]) => (st[k] || 0) > 0 || k === "ag" || k === "claude")
-          .map(([lbl, k]) => lbl + ": " + sr(st[k] || 0))
+        const srcStr = discoverSources()
+          .filter((k) => k !== "all" && ((st[k] || 0) > 0 || k === "ag" || k === "deepai" || k === "claude"))
+          .map((k) => srcLabel(k) + ": " + sr(st[k] || 0))
           .join(" \u00b7 ");
         let h =
           '<div class="unitbar"><span class="srcsum">' +
@@ -1447,7 +1454,24 @@
         const rn = document.getElementById("rightNote");
         if (rn) rn.textContent = D.demo ? "newgodev/stushower" : "100% local";
       }
+      function rebuildSourceButtons() {
+        const box = document.getElementById("sources");
+        if (!box) return;
+        const list = discoverSources();
+        const sig = list.join(",");
+        if (box.dataset.sig !== sig) {
+          box.dataset.sig = sig;
+          box.innerHTML = list.map((k) => '<button data-src="' + k + '">' + srcLabel(k) + "</button>").join("");
+          box.querySelectorAll("button").forEach((b) => {
+            b.onclick = () => {
+              srcFilter = b.dataset.src;
+              render();
+            };
+          });
+        }
+      }
       function render() {
+        rebuildSourceButtons();
         syncButtons();
         const r = ranged(),
           B = document.getElementById("body");
@@ -1558,6 +1582,10 @@
       });
       window.STUSHOWER_UPDATE = window.CCS_UPDATE = function (x) {
         if (!x) return;
+        if (x.build && CUR_BUILD && CUR_BUILD !== "__BUILD__" && x.build !== CUR_BUILD) {
+          location.reload();
+          return;
+        }
         if (x.ts && x.ts === D.ts) return;
         if (!x.ts && x.computed === D.computed) return;
         D = x;

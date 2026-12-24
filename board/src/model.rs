@@ -298,37 +298,107 @@ pub fn is_ag_model(m: &str) -> bool {
             || m.ends_with("-low"))
 }
 
+pub const DEFAULT_SOURCES: [&str; 8] = [
+    "ag", "dsh", "deepai", "claude", "cursor", "manus", "grok", "local",
+];
+
+pub fn source_label(src: &str) -> String {
+    match src {
+        "all" => "All".to_string(),
+        "ag" => "AG".to_string(),
+        "dsh" => "DSH".to_string(),
+        "deepai" => "DeepAI".to_string(),
+        "claude" => "Claude".to_string(),
+        "cursor" => "Cursor".to_string(),
+        "manus" => "Manus".to_string(),
+        "grok" => "Grok".to_string(),
+        "local" => "Local".to_string(),
+        other => {
+            let mut ch = other.chars();
+            match ch.next() {
+                Some(c) => c.to_uppercase().to_string() + ch.as_str(),
+                None => "Other".to_string(),
+            }
+        }
+    }
+}
+
+pub fn source_hue_sat(src: &str) -> (f32, f32) {
+    match src {
+        "local" => (145.0, 82.0),
+        "deepai" => (172.0, 82.0),
+        "dsh" => (217.0, 91.0),
+        "cursor" => (252.0, 84.0),
+        "manus" => (336.0, 82.0),
+        "grok" => (40.0, 94.0),
+        "ag" => (199.0, 85.0),
+        "claude" => (15.0, 63.0),
+        other => {
+            let mut h: u32 = 0;
+            for b in other.bytes() {
+                h = h.wrapping_mul(31).wrapping_add(b as u32);
+            }
+            (((h % 360) as f32 * 137.508) % 360.0, 78.0)
+        }
+    }
+}
+
+pub fn discover_sources(data: &MergedData) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(12);
+    out.push("all".to_string());
+    for &s in &DEFAULT_SOURCES {
+        out.push(s.to_string());
+    }
+    let mut extras: Vec<String> = Vec::new();
+    for k in data
+        .base
+        .src_tok
+        .keys()
+        .chain(data.base.src_today_tok.keys())
+    {
+        if !k.is_empty()
+            && k != "all"
+            && !DEFAULT_SOURCES.contains(&k.as_str())
+            && !extras.contains(k)
+        {
+            extras.push(k.clone());
+        }
+    }
+    for meta in data.base.model_catalog.values() {
+        let s = meta.source.as_str();
+        if !s.is_empty()
+            && s != "all"
+            && !DEFAULT_SOURCES.contains(&s)
+            && !extras.iter().any(|x| x == s)
+        {
+            extras.push(s.to_string());
+        }
+    }
+    extras.sort();
+    out.extend(extras);
+    out
+}
+
 pub fn match_src_with_catalog(
     m: &str,
-    filter: SrcFilter,
+    filter: &str,
     catalog: &BTreeMap<String, ModelMeta>,
 ) -> bool {
-    if filter == SrcFilter::All {
+    if filter == "all" {
         return true;
     }
     if let Some(meta) = catalog.get(m) {
-        return match filter {
-            SrcFilter::All => true,
-            SrcFilter::Ag => meta.source == "ag",
-            SrcFilter::Dsh => meta.source == "dsh",
-            SrcFilter::DeepAi => meta.source == "deepai",
-            SrcFilter::Claude => meta.source == "claude",
-            SrcFilter::Cursor => meta.source == "cursor",
-            SrcFilter::Manus => meta.source == "manus",
-            SrcFilter::Grok => meta.source == "grok",
-            SrcFilter::Local => meta.source == "local",
-        };
+        return meta.source == filter;
     }
     match filter {
-        SrcFilter::All => true,
-        SrcFilter::Local => is_local_model(m),
-        SrcFilter::DeepAi => is_deepai_model(m),
-        SrcFilter::Cursor => is_cursor_model(m),
-        SrcFilter::Manus => is_manus_model(m),
-        SrcFilter::Grok => is_grok_model(m),
-        SrcFilter::Dsh => is_dsh_model(m),
-        SrcFilter::Ag => is_ag_model(m),
-        SrcFilter::Claude => {
+        "local" => is_local_model(m),
+        "deepai" => is_deepai_model(m),
+        "cursor" => is_cursor_model(m),
+        "manus" => is_manus_model(m),
+        "grok" => is_grok_model(m),
+        "dsh" => is_dsh_model(m),
+        "ag" => is_ag_model(m),
+        "claude" => {
             !is_ag_model(m)
                 && !is_dsh_model(m)
                 && !is_deepai_model(m)
@@ -337,6 +407,7 @@ pub fn match_src_with_catalog(
                 && !is_grok_model(m)
                 && !is_local_model(m)
         }
+        other => m.to_ascii_lowercase().starts_with(&format!("{}:", other)),
     }
 }
 
@@ -805,7 +876,7 @@ pub fn format_record_datetime(at: &str) -> String {
     }
 }
 
-pub fn compute_ranged(data: &MergedData, range: TimeRange, filter: SrcFilter) -> RangedStats {
+pub fn compute_ranged(data: &MergedData, range: TimeRange, filter: &str) -> RangedStats {
     let today = parse_ymd(&data.base.today);
     let from_key = match range {
         TimeRange::All => None,
@@ -851,12 +922,12 @@ pub fn compute_ranged(data: &MergedData, range: TimeRange, filter: SrcFilter) ->
         }
         let ratio = if x.tok > 0 {
             (day_tok as f64) / (x.tok as f64)
-        } else if filter == SrcFilter::All {
+        } else if filter == "all" {
             1.0
         } else {
             0.0
         };
-        if filter == SrcFilter::All || day_tok > 0 {
+        if filter == "all" || day_tok > 0 {
             s += ((x.s as f64) * ratio).round() as u64;
             m += ((x.m as f64) * ratio).round() as u64;
             t += ((x.t as f64) * ratio).round() as u64;
