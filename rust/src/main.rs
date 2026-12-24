@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local, TimeZone, Timelike, Utc};
+use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,12 +7,28 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const CACHE_VERSION: u32 = 8;
+const CACHE_VERSION: u32 = 9;
+
+fn hk_offset() -> FixedOffset {
+    FixedOffset::east_opt(8 * 3600).unwrap()
+}
+
+fn strip_src_prefix(model: &str) -> &str {
+    model
+        .strip_prefix("deepai:")
+        .or_else(|| model.strip_prefix("cursor:"))
+        .or_else(|| model.strip_prefix("dsh:"))
+        .unwrap_or(model)
+}
 
 fn get_price(model: &str) -> Option<[f64; 4]> {
-    match model {
+    if model.starts_with("local:") {
+        return None;
+    }
+    let bare = strip_src_prefix(model);
+    match bare {
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => {
             Some([5.0, 25.0, 0.5, 6.25])
         }
@@ -21,19 +37,25 @@ fn get_price(model: &str) -> Option<[f64; 4]> {
             Some([2.0, 10.0, 0.2, 2.5])
         }
         "claude-sonnet-4-6" => Some([3.0, 15.0, 0.3, 3.75]),
-        "claude-fable-5-1" => Some([10.0, 50.0, 0.25, 12.5]),
+        "claude-fable-5-2" | "claude-fable-5-1" => Some([10.0, 50.0, 0.25, 12.5]),
         "claude-fable-5" => Some([10.0, 50.0, 1.0, 12.5]),
-        "claude-haiku-4-5" => Some([1.0, 5.0, 0.1, 1.25]),
+        "claude-haiku-5-5" | "claude-haiku-4-5" => Some([1.0, 5.0, 0.1, 1.25]),
         "gemini-4-neon-xhigh" | "gemini-4-neon-high" => Some([2.0, 12.0, 0.2, 2.5]),
         "gemini-4-carbon-high" => Some([5.0, 25.0, 0.5, 6.25]),
         "gemini-4-hydrogen-xhigh" => Some([1.25, 10.0, 0.125, 1.5]),
         "gemini-4-hydrogen-tiered-high" | "gemini-4-hydrogen-tiered-xhigh" => {
             Some([0.5, 3.0, 0.05, 0.6])
         }
+        "deepai-cyber" => Some([2.0, 10.0, 0.2, 2.5]),
+        "manus-max" => Some([3.0, 15.0, 0.3, 3.75]),
+        "manus-lite" => Some([0.8, 4.0, 0.08, 1.0]),
+        "grok-4-heavy" => Some([5.0, 25.0, 0.5, 6.25]),
         _ => {
-            let m = model.to_ascii_lowercase();
+            let m = bare.to_ascii_lowercase();
             if m.contains("carbon") {
                 Some([5.0, 25.0, 0.5, 6.25])
+            } else if m.contains("fable") {
+                Some([10.0, 50.0, 0.25, 12.5])
             } else if m.contains("neon") || m.contains("pro") {
                 Some([2.0, 12.0, 0.2, 2.5])
             } else if m.contains("hydrogen") || m.contains("flash") {
@@ -54,14 +76,24 @@ fn get_price(model: &str) -> Option<[f64; 4]> {
                 } else {
                     Some([0.27, 1.10, 0.07, 0.27])
                 }
+            } else if m.contains("deepai") {
+                Some([2.0, 10.0, 0.2, 2.5])
+            } else if m.contains("manus") {
+                if m.contains("lite") {
+                    Some([0.8, 4.0, 0.08, 1.0])
+                } else {
+                    Some([3.0, 15.0, 0.3, 3.75])
+                }
             } else if m.contains("gpt-5") || m.contains("codex") || m.contains("o3") || m.contains("o4") {
                 Some([2.5, 10.0, 0.625, 2.5])
             } else if m.contains("grok") {
-                Some([2.0, 10.0, 0.5, 2.0])
+                if m.contains("heavy") {
+                    Some([5.0, 25.0, 0.5, 6.25])
+                } else {
+                    Some([3.0, 15.0, 0.75, 3.0])
+                }
             } else if m.contains("qwen") || m.contains("llama") {
                 Some([0.4, 1.2, 0.1, 0.4])
-            } else if m.starts_with("local:") {
-                None
             } else {
                 // Auto-fallback tier for brand-new unseen cloud models so API value never drops to $0
                 Some([1.5, 7.5, 0.15, 1.875])
@@ -97,12 +129,28 @@ struct HealthCheck {
     peer_ag: usize,
     local_dsh: usize,
     peer_dsh: usize,
+    local_deepai: usize,
+    peer_deepai: usize,
     local_claude: usize,
     peer_claude: usize,
+    local_cursor: usize,
+    peer_cursor: usize,
+    local_manus: usize,
+    peer_manus: usize,
+    local_grok: usize,
+    peer_grok: usize,
     local_ag_tok: u64,
     peer_ag_tok: u64,
     local_dsh_tok: u64,
     peer_dsh_tok: u64,
+    local_deepai_tok: u64,
+    peer_deepai_tok: u64,
+    local_cursor_tok: u64,
+    peer_cursor_tok: u64,
+    local_manus_tok: u64,
+    peer_manus_tok: u64,
+    local_grok_tok: u64,
+    peer_grok_tok: u64,
     peer_merged: bool,
     total_models: usize,
     auto_models: usize,
@@ -121,6 +169,14 @@ fn infer_model_source(model: &str, file_src: &str) -> String {
     let low = model.to_ascii_lowercase();
     if low.starts_with("local:") || file_src == "local" {
         "local".to_string()
+    } else if low.starts_with("deepai:") || low.starts_with("deepai-") || file_src == "deepai" {
+        "deepai".to_string()
+    } else if low.starts_with("cursor:") || file_src == "cursor" {
+        "cursor".to_string()
+    } else if low.starts_with("manus-") || low == "manus" || file_src == "manus" {
+        "manus".to_string()
+    } else if low.starts_with("grok-") || low == "grok" || file_src == "grok" {
+        "grok".to_string()
     } else if low.starts_with("deepseek") || low.starts_with("dsh:") || file_src == "dsh" {
         "dsh".to_string()
     } else if low.starts_with("gemini")
@@ -181,6 +237,14 @@ fn auto_pretty_name(m: &str, src: &str) -> String {
         "gemini-pro-orchestrator" => return "Gemini Pro Orchestrator".to_string(),
         "deepseek-flash" => return "DeepSeek Flash (DSH)".to_string(),
         "deepseek-v4-pro" => return "DeepSeek V4 Pro (DSH)".to_string(),
+        "deepai-cyber" => return "DeepAI Cyber".to_string(),
+        "cursor:cursor-agent" => return "Cursor Agent".to_string(),
+        "manus-max" => return "Manus Max".to_string(),
+        "manus-lite" => return "Manus Lite".to_string(),
+        "manus-agent" => return "Manus Agent".to_string(),
+        "grok-4.7-build" => return "Grok 4.7 Build".to_string(),
+        "grok-4-heavy" => return "Grok 4 Heavy".to_string(),
+        "grok-build" => return "Grok Build".to_string(),
         "claude-opus-5-5-high" => return "Opus 5.5 (AG)".to_string(),
         "claude-sonnet-5-5-high" => return "Sonnet 5.5 (AG)".to_string(),
         _ => {}
@@ -188,7 +252,12 @@ fn auto_pretty_name(m: &str, src: &str) -> String {
     if m.starts_with("MODEL_PLACEHOLDER") {
         return "AG Model (Preview)".to_string();
     }
-    let clean = m.strip_prefix("local:").unwrap_or(m);
+    let clean = m
+        .strip_prefix("local:")
+        .or_else(|| m.strip_prefix("deepai:"))
+        .or_else(|| m.strip_prefix("cursor:"))
+        .or_else(|| m.strip_prefix("dsh:"))
+        .unwrap_or(m);
     let raw_segs: Vec<&str> = clean.split(|c| c == '-' || c == '_').filter(|s| !s.is_empty()).collect();
     if raw_segs.first().map(|s| s.eq_ignore_ascii_case("claude")).unwrap_or(false) && raw_segs.len() >= 2 {
         let mut fam = String::new();
@@ -215,7 +284,11 @@ fn auto_pretty_name(m: &str, src: &str) -> String {
             } else {
                 format!("{} {}", fam, ver.join("."))
             };
-            if let Some(t) = tag {
+            if src == "deepai" {
+                out.push_str(" (DeepAI)");
+            } else if src == "cursor" {
+                out.push_str(" (Cursor)");
+            } else if let Some(t) = tag {
                 out.push_str(&format!(" ({})", t));
             }
             return out;
@@ -230,6 +303,7 @@ fn auto_pretty_name(m: &str, src: &str) -> String {
             "medium" => "(Med)".to_string(),
             "low" => "(Low)".to_string(),
             "deepseek" => "DeepSeek".to_string(),
+            "deepai" => "DeepAI".to_string(),
             "gpt" => "GPT".to_string(),
             "v4" => "V4".to_string(),
             "v3" => "V3".to_string(),
@@ -256,6 +330,20 @@ fn auto_pretty_name(m: &str, src: &str) -> String {
     let joined = parts.join(" ");
     match src {
         "local" => format!("{} (Local)", joined),
+        "deepai" => {
+            if joined.contains("DeepAI") {
+                joined
+            } else {
+                format!("{} (DeepAI)", joined)
+            }
+        }
+        "cursor" => {
+            if joined.contains("Cursor") {
+                joined
+            } else {
+                format!("{} (Cursor)", joined)
+            }
+        }
         "dsh" => {
             if joined.contains("DSH") {
                 joined
@@ -271,6 +359,35 @@ fn infer_hsl(m: &str, src: &str) -> [f32; 3] {
     let low = m.to_ascii_lowercase();
     if src == "local" || low.starts_with("local:") {
         return [145.0, 82.0, 52.0];
+    }
+    if src == "deepai" || low.starts_with("deepai:") || low.starts_with("deepai-") {
+        if low.contains("cyber") {
+            return [168.0, 86.0, 54.0];
+        }
+        if low.contains("deepseek") {
+            return [182.0, 80.0, 56.0];
+        }
+        let h = fnv1a_hash(&low);
+        return [164.0 + ((h % 24) as f32), 78.0, 54.0];
+    }
+    if src == "cursor" || low.starts_with("cursor:") {
+        let h = fnv1a_hash(&low);
+        return [248.0 + ((h % 18) as f32), 84.0, 66.0];
+    }
+    if src == "manus" || low.starts_with("manus") {
+        if low.contains("lite") {
+            return [344.0, 78.0, 70.0];
+        }
+        return [336.0, 82.0, 64.0];
+    }
+    if src == "grok" || low.starts_with("grok") {
+        if low.contains("heavy") {
+            return [32.0, 95.0, 56.0];
+        }
+        if low.contains("build") || low.contains("4.7") || low.contains("4.5") {
+            return [46.0, 92.0, 60.0];
+        }
+        return [40.0, 94.0, 58.0];
     }
     if src == "dsh" || low.starts_with("deepseek") {
         if low.contains("pro") || low.contains("r1") {
@@ -320,10 +437,10 @@ fn infer_hsl(m: &str, src: &str) -> [f32; 3] {
     [hue, 78.0, 62.0]
 }
 
-fn parse_ts(s: &str) -> Option<DateTime<Local>> {
+fn parse_ts(s: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
-        .map(|dt| dt.with_timezone(&Local))
+        .map(|dt| dt.with_timezone(&hk_offset()))
 }
 
 fn file_sig(p: &Path) -> Option<(u64, u64)> {
@@ -816,6 +933,10 @@ fn collect_ag_files(
 
 
 fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
+    scan_dsh_as(path, sig, "dsh")
+}
+
+fn scan_dsh_as(path: &Path, sig: (u64, u64), src_tag: &str) -> (FileCacheEntry, bool) {
     let mut days: HashMap<String, DayRec> = HashMap::new();
     let mut hours: HashMap<String, HourRec> = HashMap::new();
     let mut slots: HashMap<i64, u64> = HashMap::new();
@@ -825,6 +946,7 @@ fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
     let mut last_model: Option<String> = None;
     let mut sub = false;
     let mut is_live = false;
+    let title_prefix = if src_tag == "deepai" { "[DeepAI]" } else { "[DSH]" };
 
     if let Ok(txt) = fs::read_to_string(path) {
         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
@@ -897,7 +1019,7 @@ fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
             if let Some(rt) = raw_title {
                 let clean: String = rt.trim().replace('\n', " ").chars().take(52).collect();
                 if !clean.is_empty() {
-                    title = Some(format!("[DSH] {}", clean));
+                    title = Some(format!("{} {}", title_prefix, clean));
                 }
             }
             if title.is_none() {
@@ -906,10 +1028,10 @@ fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
                     .and_then(|s| s.to_str())
                     .unwrap_or("session");
                 let short: String = stem.trim_start_matches("session-").chars().take(8).collect();
-                title = Some(format!("[DSH] {}", short));
+                title = Some(format!("{} {}", title_prefix, short));
             }
 
-            let model = rows
+            let raw_model = rows
                 .and_then(|r| r.get("modelSelection"))
                 .and_then(|o| o.get("val"))
                 .and_then(|o| o.get("lastUsed"))
@@ -919,6 +1041,11 @@ fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("deepseek-flash")
                 .to_string();
+            let model = if src_tag == "deepai" && !raw_model.to_ascii_lowercase().starts_with("deepai") {
+                format!("deepai:{}", raw_model)
+            } else {
+                raw_model
+            };
             last_model = Some(model.clone());
 
             let totals = rows
@@ -977,7 +1104,7 @@ fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
                     first = Some(if first_sec > 0 { first_sec } else { anchor_sec });
                     last = Some(anchor_sec);
                     if let Some(dt) = DateTime::from_timestamp(anchor_sec, 0) {
-                        let q = dt.with_timezone(&Local);
+                        let q = dt.with_timezone(&hk_offset());
                         let d = q.format("%Y-%m-%d").to_string();
                         let hr = q.hour() as usize;
                         let hk = format!("{} {:02}", d, hr);
@@ -1032,7 +1159,7 @@ fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
 
     (
         FileCacheEntry {
-            src: "dsh".to_string(),
+            src: src_tag.to_string(),
             sub,
             sig,
             offset: sig.1,
@@ -1046,6 +1173,430 @@ fn scan_dsh(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
         },
         is_live,
     )
+}
+
+fn scan_deepai_pi(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
+    let mut days: HashMap<String, DayRec> = HashMap::new();
+    let mut hours: HashMap<String, HourRec> = HashMap::new();
+    let mut slots: HashMap<i64, u64> = HashMap::new();
+    let mut title: Option<String> = None;
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    let mut last_model: Option<String> = None;
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut saw_session = false;
+
+    if let Ok(file) = File::open(path) {
+        let reader = BufReader::with_capacity(64 * 1024, file);
+        for line_res in reader.lines() {
+            let line = match line_res {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let etype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if etype != "message" {
+                continue;
+            }
+            if let Some(eid) = val.get("id").and_then(|v| v.as_str()) {
+                if !seen_ids.insert(eid.to_string()) {
+                    continue;
+                }
+            }
+            let msg = match val.get("message").and_then(|v| v.as_object()) {
+                Some(m) => m,
+                None => continue,
+            };
+            let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let dt = val
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .and_then(parse_ts)
+                .or_else(|| {
+                    msg.get("timestamp")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|ms| {
+                            let sec = if ms > 1_000_000_000_000 { ms / 1000 } else { ms };
+                            DateTime::from_timestamp(sec, 0).map(|u| u.with_timezone(&hk_offset()))
+                        })
+                });
+            let q = match dt {
+                Some(d) => d,
+                None => continue,
+            };
+            let sec = q.timestamp();
+            if first.map_or(true, |f| sec < f) {
+                first = Some(sec);
+            }
+            if last.map_or(true, |l| sec > l) {
+                last = Some(sec);
+            }
+            let d = q.format("%Y-%m-%d").to_string();
+            let hr = q.hour() as usize;
+            let hk = format!("{} {:02}", d, hr);
+
+            if role == "user" {
+                if title.is_none() {
+                    let mut utxt = String::new();
+                    if let Some(s) = msg.get("content").and_then(|v| v.as_str()) {
+                        utxt = s.to_string();
+                    } else if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                                if !t.trim().is_empty() {
+                                    utxt = t.to_string();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let clean: String = utxt.trim().replace('\n', " ").chars().take(52).collect();
+                    if !clean.is_empty() {
+                        title = Some(format!("[DeepAI] {}", clean));
+                    }
+                }
+                let day_rec = days.entry(d).or_default();
+                if !saw_session {
+                    day_rec.s += 1;
+                    saw_session = true;
+                }
+                day_rec.m += 1;
+                day_rec.h[hr] += 1;
+                hours.entry(hk).or_default().m += 1;
+                *slots.entry(sec.div_euclid(600)).or_insert(0) += 1;
+            } else if role == "assistant" {
+                let raw_m = msg
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("deepai-cyber");
+                let model = if raw_m.to_ascii_lowercase().starts_with("deepai") {
+                    raw_m.to_string()
+                } else {
+                    format!("deepai:{}", raw_m)
+                };
+                last_model = Some(model.clone());
+
+                let mut tools = 0u64;
+                if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let ct = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if ct == "toolCall" || ct == "tool_use" {
+                            tools += 1;
+                        }
+                    }
+                }
+                if tools == 0 && msg.get("stopReason").and_then(|v| v.as_str()) == Some("toolUse") {
+                    tools = 1;
+                }
+
+                let usage = msg.get("usage").and_then(|v| v.as_object());
+                let v = [
+                    usage.and_then(|u| u.get("input")).and_then(|x| x.as_u64()).unwrap_or(0),
+                    usage.and_then(|u| u.get("output")).and_then(|x| x.as_u64()).unwrap_or(0),
+                    usage.and_then(|u| u.get("cacheRead")).and_then(|x| x.as_u64()).unwrap_or(0),
+                    usage.and_then(|u| u.get("cacheWrite")).and_then(|x| x.as_u64()).unwrap_or(0),
+                ];
+                let tt: u64 = v.iter().sum();
+
+                let day_rec = days.entry(d).or_default();
+                if !saw_session {
+                    day_rec.s += 1;
+                    saw_session = true;
+                }
+                day_rec.m += 1;
+                day_rec.t += tools;
+                day_rec.h[hr] += 1;
+                let hrec = hours.entry(hk).or_default();
+                hrec.m += 1;
+                *slots.entry(sec.div_euclid(600)).or_insert(0) += 1;
+
+                if tt > 0 {
+                    day_rec.tok += tt;
+                    *day_rec.bm.entry(model.clone()).or_insert(0) += tt;
+                    let eu = day_rec.u.entry(model.clone()).or_insert([0; 4]);
+                    for i in 0..4 {
+                        eu[i] += v[i];
+                    }
+                    *hrec.bm.entry(model.clone()).or_insert(0) += tt;
+                    if let Some(pr) = get_price(&model) {
+                        let cost = (v[0] as f64 * pr[0]
+                            + v[1] as f64 * pr[1]
+                            + v[2] as f64 * pr[2]
+                            + v[3] as f64 * pr[3])
+                            / 1e6;
+                        let sv = (v[2] as f64 * (pr[0] - pr[2])).max(0.0) / 1e6;
+                        day_rec.c += cost;
+                        day_rec.sv += sv;
+                        *day_rec.cm.entry(model.clone()).or_insert(0.0) += cost;
+                        *hrec.cm.entry(model.clone()).or_insert(0.0) += cost;
+                    }
+                }
+            }
+        }
+    }
+
+    if title.is_none() {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("session");
+        let short: String = stem.chars().rev().take(8).collect::<String>().chars().rev().collect();
+        title = Some(format!("[DeepAI] {}", short));
+    }
+    let now_sec = Utc::now().timestamp();
+    let is_live = last.map_or(false, |l| (now_sec - l).abs() < 180);
+
+    (
+        FileCacheEntry {
+            src: "deepai".to_string(),
+            sub: false,
+            sig,
+            offset: sig.1,
+            title,
+            first,
+            last,
+            last_model,
+            days,
+            hours,
+            slots,
+        },
+        is_live,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtraEvent {
+    ts: i64,
+    m: String,
+    #[serde(rename = "in", default)]
+    t_in: u64,
+    #[serde(rename = "out", default)]
+    t_out: u64,
+    #[serde(default)]
+    cr: u64,
+    #[serde(default)]
+    cw: u64,
+    #[serde(default)]
+    msgs: u64,
+    #[serde(default)]
+    tools: u64,
+    #[serde(default)]
+    cost: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtraSession {
+    src: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    sub: bool,
+    #[serde(default)]
+    live: bool,
+    #[serde(default)]
+    first: Option<i64>,
+    #[serde(default)]
+    last: Option<i64>,
+    #[serde(default)]
+    last_model: Option<String>,
+    #[serde(default)]
+    events: Vec<ExtraEvent>,
+}
+
+fn scan_extra(path: &Path, sig: (u64, u64)) -> (FileCacheEntry, bool) {
+    let mut days: HashMap<String, DayRec> = HashMap::new();
+    let mut hours: HashMap<String, HourRec> = HashMap::new();
+    let mut slots: HashMap<i64, u64> = HashMap::new();
+    let mut src = "extra".to_string();
+    let mut sub = false;
+    let mut is_live = false;
+    let mut title: Option<String> = None;
+    let mut first: Option<i64> = None;
+    let mut last: Option<i64> = None;
+    let mut last_model: Option<String> = None;
+
+    if let Ok(txt) = fs::read_to_string(path) {
+        if let Ok(sess) = serde_json::from_str::<ExtraSession>(&txt) {
+            src = sess.src;
+            sub = sess.sub;
+            is_live = sess.live;
+            title = sess.title;
+            first = sess.first;
+            last = sess.last;
+            last_model = sess.last_model;
+
+            let mut saw_session = false;
+            for ev in &sess.events {
+                let dt = match DateTime::from_timestamp(ev.ts, 0) {
+                    Some(u) => u.with_timezone(&hk_offset()),
+                    None => continue,
+                };
+                if first.map_or(true, |f| ev.ts < f) {
+                    first = Some(ev.ts);
+                }
+                if last.map_or(true, |l| ev.ts > l) {
+                    last = Some(ev.ts);
+                }
+                let d = dt.format("%Y-%m-%d").to_string();
+                let hr = dt.hour() as usize;
+                let hk = format!("{} {:02}", d, hr);
+
+                let day_rec = days.entry(d).or_default();
+                if !sub && !saw_session {
+                    day_rec.s += 1;
+                    saw_session = true;
+                }
+                if !sub {
+                    day_rec.m += ev.msgs;
+                    day_rec.h[hr] += ev.msgs.max(1);
+                    *slots.entry(ev.ts.div_euclid(600)).or_insert(0) += 1;
+                }
+                day_rec.t += ev.tools;
+                let hrec = hours.entry(hk).or_default();
+                if !sub {
+                    hrec.m += ev.msgs;
+                }
+
+                let v = [ev.t_in, ev.t_out, ev.cr, ev.cw];
+                let tt: u64 = v.iter().sum();
+                if tt > 0 {
+                    let model = ev.m.clone();
+                    last_model = Some(model.clone());
+                    day_rec.tok += tt;
+                    *day_rec.bm.entry(model.clone()).or_insert(0) += tt;
+                    let eu = day_rec.u.entry(model.clone()).or_insert([0; 4]);
+                    for i in 0..4 {
+                        eu[i] += v[i];
+                    }
+                    *hrec.bm.entry(model.clone()).or_insert(0) += tt;
+
+                    let pr_opt = get_price(&model);
+                    let cost = if let Some(ec) = ev.cost.filter(|&c| c > 0.0) {
+                        ec
+                    } else if let Some(pr) = pr_opt {
+                        (v[0] as f64 * pr[0]
+                            + v[1] as f64 * pr[1]
+                            + v[2] as f64 * pr[2]
+                            + v[3] as f64 * pr[3])
+                            / 1e6
+                    } else {
+                        0.0
+                    };
+                    let sv = if let Some(pr) = pr_opt {
+                        (v[2] as f64 * (pr[0] - pr[2])).max(0.0) / 1e6
+                    } else {
+                        0.0
+                    };
+                    day_rec.c += cost;
+                    day_rec.sv += sv;
+                    *day_rec.cm.entry(model.clone()).or_insert(0.0) += cost;
+                    *hrec.cm.entry(model.clone()).or_insert(0.0) += cost;
+                }
+            }
+        }
+    }
+
+    (
+        FileCacheEntry {
+            src,
+            sub,
+            sig,
+            offset: sig.1,
+            title,
+            first,
+            last,
+            last_model,
+            days,
+            hours,
+            slots,
+        },
+        is_live,
+    )
+}
+
+fn collect_deepai_files(deepai_root: &Path, items: &mut Vec<WorkItem>) {
+    // 1) DeepAI pi native JSONL sessions: <root>/pi/deepai/sessions/**/*.jsonl
+    let pi_root = deepai_root.join("pi").join("deepai").join("sessions");
+    if pi_root.is_dir() {
+        let mut stack = vec![pi_root];
+        while let Some(dir) = stack.pop() {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                        if let Some(sig) = file_sig(&p) {
+                            items.push(WorkItem {
+                                path_str: p.to_string_lossy().into_owned(),
+                                path: p,
+                                src: "deepai_pi",
+                                sub: false,
+                                title: None,
+                                running: false,
+                                sig,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2) DeepAI bundled DSH projcache sessions: <root>/dsh/storages/session_projcache/sessions/*.json
+    let dsh_root = deepai_root
+        .join("dsh")
+        .join("storages")
+        .join("session_projcache")
+        .join("sessions");
+    if dsh_root.is_dir() {
+        if let Ok(rd) = fs::read_dir(&dsh_root) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    if let Some(sig) = file_sig(&p) {
+                        items.push(WorkItem {
+                            path_str: p.to_string_lossy().into_owned(),
+                            path: p,
+                            src: "deepai_dsh",
+                            sub: false,
+                            title: None,
+                            running: false,
+                            sig,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_extra_files(extra_root: &Path, items: &mut Vec<WorkItem>) {
+    let rd = match fs::read_dir(extra_root) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("json") {
+            if let Some(sig) = file_sig(&p) {
+                items.push(WorkItem {
+                    path_str: p.to_string_lossy().into_owned(),
+                    path: p,
+                    src: "extra",
+                    sub: false,
+                    title: None,
+                    running: false,
+                    sig,
+                });
+            }
+        }
+    }
 }
 
 fn collect_dsh_files(dsh_root: &Path, items: &mut Vec<WorkItem>) {
@@ -1151,7 +1702,12 @@ fn dedup_key(src: &str, path_str: &str) -> String {
         }
     }
     if let Some(fname) = parts.last() {
-        return format!("{}:{}", src, fname.to_ascii_lowercase());
+        let low_fn = fname.to_ascii_lowercase();
+        // Prevent any DSH session UUID from ever double-counting across ~/.dsh and ~/.deepai-code/userdata/deepai/dsh
+        if (src == "dsh" || src == "deepai") && low_fn.ends_with(".json") && low_fn.len() == 41 {
+            return format!("dsh_uuid:{}", low_fn);
+        }
+        return format!("{}:{}", src, low_fn);
     }
     format!("{}:{}", src, norm.to_ascii_lowercase())
 }
@@ -1221,6 +1777,8 @@ fn main() {
     let mut merge_meta_path = String::new();
     let mut merge_tag = "[PEER]".to_string();
     let mut dsh_root = String::new();
+    let mut deepai_root = String::new();
+    let mut extra_root = String::new();
     let mut model_reg_path = String::new();
 
     let mut i = 1;
@@ -1229,6 +1787,8 @@ fn main() {
             "--claude-root" => claude_root = args[i + 1].clone(),
             "--ag-root" => ag_root = args[i + 1].clone(),
             "--dsh-root" => dsh_root = args[i + 1].clone(),
+            "--deepai-root" => deepai_root = args[i + 1].clone(),
+            "--extra-root" => extra_root = args[i + 1].clone(),
             "--ag-meta" => ag_meta_path = args[i + 1].clone(),
             "--cache" => cache_path = args[i + 1].clone(),
             "--out-json" => out_json = args[i + 1].clone(),
@@ -1279,6 +1839,12 @@ fn main() {
     if !dsh_root.is_empty() {
         collect_dsh_files(Path::new(&dsh_root), &mut work);
     }
+    if !deepai_root.is_empty() {
+        collect_deepai_files(Path::new(&deepai_root), &mut work);
+    }
+    if !extra_root.is_empty() {
+        collect_extra_files(Path::new(&extra_root), &mut work);
+    }
 
     let mut ag_running_paths: HashSet<String> = HashSet::new();
     for w in &work {
@@ -1293,7 +1859,10 @@ fn main() {
         .map(|w| {
             let prev = old_cache.files.get(&w.path_str);
             if let Some(p) = prev {
-                if p.sig == w.sig && (w.src == "dsh" || p.sub == w.sub) {
+                let sig_match = p.sig == w.sig
+                    && (matches!(w.src, "dsh" | "deepai_pi" | "deepai_dsh" | "extra")
+                        || p.sub == w.sub);
+                if sig_match {
                     let mut keep = p.clone();
                     if w.src == "ag" && w.title.is_some() {
                         keep.title = w.title.clone();
@@ -1301,13 +1870,25 @@ fn main() {
                     return (w.path_str.clone(), keep, false, false);
                 }
             }
-            if w.src == "claude" {
-                (w.path_str.clone(), scan_claude(&w.path, w.sub, w.sig), true, false)
-            } else if w.src == "dsh" {
-                let (e, live) = scan_dsh(&w.path, w.sig);
-                (w.path_str.clone(), e, true, live)
-            } else {
-                (w.path_str.clone(), scan_ag(&w.path, w.sub, w.title.clone(), w.sig, prev), true, false)
+            match w.src {
+                "claude" => (w.path_str.clone(), scan_claude(&w.path, w.sub, w.sig), true, false),
+                "dsh" => {
+                    let (e, live) = scan_dsh(&w.path, w.sig);
+                    (w.path_str.clone(), e, true, live)
+                }
+                "deepai_pi" => {
+                    let (e, live) = scan_deepai_pi(&w.path, w.sig);
+                    (w.path_str.clone(), e, true, live)
+                }
+                "deepai_dsh" => {
+                    let (e, live) = scan_dsh_as(&w.path, w.sig, "deepai");
+                    (w.path_str.clone(), e, true, live)
+                }
+                "extra" => {
+                    let (e, live) = scan_extra(&w.path, w.sig);
+                    (w.path_str.clone(), e, true, live)
+                }
+                _ => (w.path_str.clone(), scan_ag(&w.path, w.sub, w.title.clone(), w.sig, prev), true, false),
             }
         })
         .collect();
@@ -1325,7 +1906,7 @@ fn main() {
     }
     let changed = rescanned > 0 || fresh_files.len() != old_cache.files.len();
 
-    // Persist cache atomically only if changed (minimizes SSD writes)
+    // Persist cache atomically only if changed (saves laptop SSD writes!)
     if changed && !cache_path.is_empty() {
         let disk = DiskCache {
             version: CACHE_VERSION,
@@ -1346,8 +1927,23 @@ fn main() {
     let mut key_to_path: HashMap<String, String> = HashMap::with_capacity(fresh_files.len() + 64);
     for (p, r) in &fresh_files {
         let dk = dedup_key(&r.src, p);
-        key_to_path.insert(dk, p.clone());
-        merged_files.insert(p.clone(), r.clone());
+        if let Some(existing_path) = key_to_path.get(&dk).cloned() {
+            let take_new = merged_files
+                .get(&existing_path)
+                .map(|old| {
+                    entry_total_tok(r) > entry_total_tok(old)
+                        || (entry_total_tok(r) == entry_total_tok(old) && r.sig.1 > old.sig.1)
+                })
+                .unwrap_or(true);
+            if take_new {
+                merged_files.remove(&existing_path);
+                key_to_path.insert(dk, p.clone());
+                merged_files.insert(p.clone(), r.clone());
+            }
+        } else {
+            key_to_path.insert(dk, p.clone());
+            merged_files.insert(p.clone(), r.clone());
+        }
     }
 
     if !merge_cache_path.is_empty() {
@@ -1402,9 +1998,9 @@ fn main() {
                     let take_remote = merged_files
                         .get(&existing_path)
                         .map(|loc| {
-                            rentry.sig.1 > loc.sig.1
-                                || (rentry.sig.1 == loc.sig.1
-                                    && entry_total_tok(&rentry) > entry_total_tok(loc))
+                            let rt = entry_total_tok(&rentry);
+                            let lt = entry_total_tok(loc);
+                            rt > lt || (rt == lt && rentry.sig.1 > loc.sig.1)
                         })
                         .unwrap_or(true);
                     if take_remote {
@@ -1431,15 +2027,11 @@ fn main() {
         }
     }
 
-    let now = Local::now();
+    let now_utc = Utc::now();
+    let now = now_utc.with_timezone(&hk_offset());
     let today = now.format("%Y-%m-%d").to_string();
-    let t_start_naive = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
-    let t_start = Local
-        .from_local_datetime(&t_start_naive)
-        .earliest()
-        .map(|dt| dt.timestamp())
-        .unwrap_or_else(|| now.timestamp())
-        .div_euclid(600);
+    let t_start_dt = parse_ts(&format!("{}T00:00:00+08:00", today)).unwrap();
+    let t_start = t_start_dt.timestamp().div_euclid(600);
     let nowslot = now.timestamp().div_euclid(600);
 
     let mut days_map: BTreeMap<String, (DayRec, HashMap<String, u64>)> = BTreeMap::new();
@@ -1451,13 +2043,11 @@ fn main() {
     let mut agents: u64 = 0;
     let mut running: u64 = 0;
     let mut src_tok: HashMap<String, u64> = HashMap::new();
-    src_tok.insert("ag".to_string(), 0);
-    src_tok.insert("dsh".to_string(), 0);
-    src_tok.insert("claude".to_string(), 0);
     let mut src_today_tok: HashMap<String, u64> = HashMap::new();
-    src_today_tok.insert("ag".to_string(), 0);
-    src_today_tok.insert("dsh".to_string(), 0);
-    src_today_tok.insert("claude".to_string(), 0);
+    for s in ["ag", "dsh", "deepai", "claude", "cursor", "manus", "grok"] {
+        src_tok.insert(s.to_string(), 0);
+        src_today_tok.insert(s.to_string(), 0);
+    }
 
     // Load persistent auto-model registry (detects any brand-new model & auto-improves pricing/colors/names!)
     let mut reg: ModelRegistry = if !model_reg_path.is_empty() {
@@ -1475,7 +2065,7 @@ fn main() {
     let mut newly_detected_now: Vec<String> = Vec::new();
     let mut model_totals: HashMap<String, (u64, String)> = HashMap::new();
 
-    // First quick pass: discover ALL models across local + merged peer & compute HealthCheck
+    // First quick pass: discover ALL models across local + merged Peer & compute dual-machine HealthCheck
     let mut health = HealthCheck::default();
     for (p, r) in &merged_files {
         let is_remote = p.starts_with("remote::");
@@ -1488,8 +2078,16 @@ fn main() {
             (true, "ag") => { health.peer_ag += 1; health.peer_ag_tok += file_tok; }
             (false, "dsh") => { health.local_dsh += 1; health.local_dsh_tok += file_tok; }
             (true, "dsh") => { health.peer_dsh += 1; health.peer_dsh_tok += file_tok; }
+            (false, "deepai") => { health.local_deepai += 1; health.local_deepai_tok += file_tok; }
+            (true, "deepai") => { health.peer_deepai += 1; health.peer_deepai_tok += file_tok; }
             (false, "claude") => { health.local_claude += 1; }
             (true, "claude") => { health.peer_claude += 1; }
+            (false, "cursor") => { health.local_cursor += 1; health.local_cursor_tok += file_tok; }
+            (true, "cursor") => { health.peer_cursor += 1; health.peer_cursor_tok += file_tok; }
+            (false, "manus") => { health.local_manus += 1; health.local_manus_tok += file_tok; }
+            (true, "manus") => { health.peer_manus += 1; health.peer_manus_tok += file_tok; }
+            (false, "grok") => { health.local_grok += 1; health.local_grok_tok += file_tok; }
+            (true, "grok") => { health.peer_grok += 1; health.peer_grok_tok += file_tok; }
             _ => {}
         }
         for x in r.days.values() {
@@ -1666,7 +2264,10 @@ fn main() {
             if is_live {
                 running += 1;
             }
-            if chat_today_tok > 0 || ((r.src == "ag" || r.src == "dsh") && chat_all_tok > 4_000_000) {
+            if chat_today_tok > 0
+                || ((r.src == "ag" || r.src == "dsh" || r.src == "deepai" || r.src == "cursor" || r.src == "manus" || r.src == "grok")
+                    && chat_all_tok > 1_000_000)
+            {
                 top_chats.push(OutTopChat {
                     t: r.title.clone().unwrap_or_else(|| "Untitled chat".to_string()),
                     src: r.src.clone(),
@@ -1681,7 +2282,7 @@ fn main() {
 
     lanes.sort_by_key(|l| l.s.first().copied().unwrap_or(0));
     top_chats.sort_by(|a, b| b.todayTok.cmp(&a.todayTok).then(b.tok.cmp(&a.tok)));
-    top_chats.truncate(14);
+    top_chats.truncate(30);
 
     let mut maxpar: HashMap<String, u64> = HashMap::new();
     let mut best_slot = nowslot;
@@ -1692,7 +2293,7 @@ fn main() {
             best_slot = k;
         }
         if let Some(dt) = DateTime::from_timestamp(k * 600, 0) {
-            let d = dt.with_timezone(&Local).format("%Y-%m-%d").to_string();
+            let d = dt.with_timezone(&hk_offset()).format("%Y-%m-%d").to_string();
             let e = maxpar.entry(d).or_insert(0);
             if n > *e {
                 *e = n;
@@ -1702,7 +2303,7 @@ fn main() {
 
     let best_at = DateTime::from_timestamp(best_slot * 600, 0)
         .map(|dt| {
-            dt.with_timezone(&Local)
+            dt.with_timezone(&hk_offset())
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         })
@@ -1737,7 +2338,7 @@ fn main() {
     let payload = OutPayload {
         today,
         computed: now.format("%Y-%m-%d %H:%M:%S").to_string(),
-        ts: now.timestamp(),
+        ts: now_utc.timestamp(),
         engine: "rust+py".to_string(),
         rustMs: t0.elapsed().as_millis(),
         rescanned,

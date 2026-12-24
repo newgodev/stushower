@@ -30,6 +30,12 @@ DEFAULT_CLAUDE_ROOT = os.path.expanduser(os.path.join("~", ".claude", "projects"
 DEFAULT_AG_ROOT = os.path.expanduser(os.path.join("~", ".gemini", "antigravity", "brain"))
 DEFAULT_AG_DB = os.path.expanduser(os.path.join("~", ".gemini", "antigravity", "conversation_summaries.db"))
 DEFAULT_DSH_ROOT = os.path.expanduser(os.path.join("~", ".dsh", "storages", "session_projcache", "sessions"))
+DEFAULT_DEEPAI_ROOT = os.path.expanduser(os.path.join("~", ".deepai-code", "userdata", "deepai"))
+
+try:
+    import collectors as _collectors
+except Exception:
+    _collectors = None
 
 JE = {"user", "assistant", "attachment", "system"}
 LOCAL = datetime.datetime.now().astimezone().tzinfo
@@ -488,7 +494,7 @@ def scan_ag(path, sub, title, size, prev=None):
     return entry
 
 
-def build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db, dsh_root="", model_reg="", merge_cache="", merge_meta="", merge_tag="[PEER]"):
+def build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db, dsh_root="", deepai_root="", extra_root="", model_reg="", merge_cache="", merge_meta="", merge_tag="[PEER]"):
     meta_path = os.path.join(out_dir, ".ag-meta.json")
     cache_path = os.path.join(out_dir, ".stushower-cache-rs.json")
     out_json = os.path.join(out_dir, ".stushower-out-rs.json")
@@ -505,6 +511,10 @@ def build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db, dsh_root="", mode
         "--out-json", out_json,
         "--model-registry", model_reg,
     ]
+    if deepai_root and os.path.isdir(deepai_root):
+        cmd += ["--deepai-root", deepai_root]
+    if extra_root and os.path.isdir(extra_root):
+        cmd += ["--extra-root", extra_root]
     if merge_cache and os.path.isfile(merge_cache):
         cmd += ["--merge-cache", merge_cache, "--merge-tag", merge_tag or "[PEER]"]
         if merge_meta and os.path.isfile(merge_meta):
@@ -741,18 +751,42 @@ def write_board(out_dir, data):
         os.replace(tmp, path)
 
 
-def build(out_dir, claude_root=DEFAULT_CLAUDE_ROOT, ag_root=DEFAULT_AG_ROOT, ag_db=DEFAULT_AG_DB, dsh_root=DEFAULT_DSH_ROOT, model_reg="", merge_cache="", merge_meta="", merge_tag="[PEER]", use_rust=True):
+def build(out_dir, claude_root=DEFAULT_CLAUDE_ROOT, ag_root=DEFAULT_AG_ROOT, ag_db=DEFAULT_AG_DB, dsh_root=DEFAULT_DSH_ROOT, deepai_root=DEFAULT_DEEPAI_ROOT, cursor_db="", manus_dirs=None, grok_sessions_root="", grok_exports_root="", model_reg="", merge_cache="", merge_meta="", merge_tag="[PEER]", use_rust=True):
+    extra_root = os.path.join(out_dir, ".extra_sessions")
+    col_state = os.path.join(out_dir, ".collectors_state.json")
+    grok_live_path = os.path.join(out_dir, ".grok_live.json")
+    grok_live = None
+    if _collectors is not None:
+        try:
+            cres = _collectors.run_all_collectors(
+                extra_root,
+                col_state,
+                cursor_db=cursor_db or None,
+                manus_dirs=manus_dirs,
+                grok_sessions_root=grok_sessions_root or None,
+                grok_exports_root=grok_exports_root or None,
+                grok_live_out=grok_live_path,
+            )
+            grok_live = cres.get("grok_live")
+        except Exception:
+            pass
     rust_bin = find_rust_bin() if use_rust else None
     if rust_bin:
-        data = build_rust(rust_bin, out_dir, claude_root, ag_root, ag_db, dsh_root=dsh_root, model_reg=model_reg, merge_cache=merge_cache, merge_meta=merge_meta, merge_tag=merge_tag)
+        data = build_rust(
+            rust_bin, out_dir, claude_root, ag_root, ag_db,
+            dsh_root=dsh_root, deepai_root=deepai_root, extra_root=extra_root,
+            model_reg=model_reg, merge_cache=merge_cache, merge_meta=merge_meta, merge_tag=merge_tag,
+        )
     else:
         data = build_python(out_dir, claude_root, ag_root, ag_db, dsh_root=dsh_root)
+    if grok_live:
+        data["grokLive"] = grok_live
     write_board(out_dir, data)
     return int(data.get("rescanned", 0)), int(data.get("files", 0)), data
 
 
 def main():
-    ap = argparse.ArgumentParser(description="stushower -- local Claude Code & Antigravity usage stats board.")
+    ap = argparse.ArgumentParser(description="stushower -- local multi-agent AI usage stats board.")
     ap.add_argument("--out", default=HERE, help="output directory (default: next to this script)")
     ap.add_argument("--watch", type=float, default=0, help="rebuild every N seconds (0 = once)")
     ap.add_argument("--no-rust", action="store_true", help="force built-in pure-Python scanner")
@@ -761,12 +795,20 @@ def main():
     ap.add_argument("--ag-root", default=DEFAULT_AG_ROOT, help="Google Antigravity brain directory")
     ap.add_argument("--ag-db", default=DEFAULT_AG_DB, help="Google Antigravity conversation_summaries.db")
     ap.add_argument("--dsh-root", default=DEFAULT_DSH_ROOT, help="DeepSeek Harness (.dsh) sessions directory")
+    ap.add_argument("--deepai-root", default=DEFAULT_DEEPAI_ROOT, help="DeepAI Code (~/.deepai-code/userdata/deepai) directory")
+    ap.add_argument("--cursor-db", default="", help="Optional Cursor state.vscdb path (auto-detected by default)")
+    ap.add_argument("--manus-dir", default="", help="Optional extra directory to scan for Manus getSessionV2*.json exports")
+    ap.add_argument("--grok-sessions", default="", help="Optional Grok CLI ~/.grok/sessions directory")
+    ap.add_argument("--grok-exports", default="", help="Optional directory containing exported Grok web conversation JSONs")
     ap.add_argument("--model-registry", default="", help="Path to persistent model_registry.json")
     ap.add_argument("--merge-cache", default="", help="Optional peer machine stushower cache JSON to merge")
     ap.add_argument("--merge-meta", default="", help="Optional peer machine .ag-meta.json")
     ap.add_argument("--merge-tag", default="[PEER]", help="Title prefix tag for peer machine sessions")
     a = ap.parse_args()
     out_dir = os.path.abspath(os.path.expanduser(a.out))
+    manus_dirs = None
+    if a.manus_dir:
+        manus_dirs = [os.path.expanduser(a.manus_dir), os.path.expanduser(os.path.join("~", "Downloads"))]
 
     while True:
         t0 = time.time()
@@ -777,6 +819,11 @@ def main():
                 ag_root=os.path.expanduser(a.ag_root),
                 ag_db=os.path.expanduser(a.ag_db),
                 dsh_root=os.path.expanduser(a.dsh_root),
+                deepai_root=os.path.expanduser(a.deepai_root),
+                cursor_db=os.path.expanduser(a.cursor_db) if a.cursor_db else "",
+                manus_dirs=manus_dirs,
+                grok_sessions_root=os.path.expanduser(a.grok_sessions) if a.grok_sessions else "",
+                grok_exports_root=os.path.expanduser(a.grok_exports) if a.grok_exports else "",
                 model_reg=os.path.expanduser(a.model_registry) if a.model_registry else "",
                 merge_cache=os.path.expanduser(a.merge_cache) if a.merge_cache else "",
                 merge_meta=os.path.expanduser(a.merge_meta) if a.merge_meta else "",
@@ -785,8 +832,11 @@ def main():
             )
             eng = data.get("engine", "py")
             st = data.get("srcTok") or {}
-            msg = "built board.html [%s] from %d files (%d rescanned, AG=%d tok, DSH=%d tok, Claude=%d tok) in %.2fs" % (
-                eng, total, rescanned, int(st.get("ag", 0)), int(st.get("dsh", 0)), int(st.get("claude", 0)), time.time() - t0,
+            msg = "built board.html [%s] from %d files (%d rescanned, AG=%d DSH=%d DeepAI=%d Claude=%d Cursor=%d Manus=%d Grok=%d) in %.2fs" % (
+                eng, total, rescanned,
+                int(st.get("ag", 0)), int(st.get("dsh", 0)), int(st.get("deepai", 0)),
+                int(st.get("claude", 0)), int(st.get("cursor", 0)), int(st.get("manus", 0)),
+                int(st.get("grok", 0)), time.time() - t0,
             )
         except Exception as e:
             msg = "error: %r" % e

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>stushower — Claude Code, Antigravity &amp; DSH Stats</title>
+    <title>stushower — Multi-Agent AI Usage Stats</title>
     <style>
       :root {
         color-scheme: dark;
@@ -122,13 +122,18 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
+        flex-wrap: wrap;
+        gap: 6px;
         margin-top: -6px;
       }
+      .subbar .seg {
+        flex-wrap: wrap;
+        gap: 1px;
+      }
       .subbar .seg button {
-        height: 24px;
-        font-size: 11.5px;
-        padding: 0 8px;
+        height: 22px;
+        font-size: 11px;
+        padding: 0 6.5px;
       }
       .badge {
         font-size: 11px;
@@ -486,7 +491,7 @@
       <div class="brand">
         <div class="brand-l">
           <span class="bname">stushower</span>
-          <span class="bsub">Claude Code &middot; Antigravity</span>
+          <span class="bsub">AG &middot; DSH &middot; DeepAI &middot; Claude &middot; Cursor &middot; Manus &middot; Grok</span>
         </div>
         <span class="badge" id="liveBadge"><span class="live-dot"></span>Live</span>
       </div>
@@ -505,9 +510,13 @@
       <div class="subbar">
         <div class="seg" id="sources">
           <button data-src="all" class="on">All</button
-          ><button data-src="ag">Antigravity</button
+          ><button data-src="ag">AG</button
           ><button data-src="dsh">DSH</button
-          ><button data-src="claude">Claude</button>
+          ><button data-src="deepai">DeepAI</button
+          ><button data-src="claude">Claude</button
+          ><button data-src="cursor">Cursor</button
+          ><button data-src="manus">Manus</button
+          ><button data-src="grok">Grok</button>
         </div>
         <span class="pill-r" id="rightNote">100% local</span>
       </div>
@@ -539,7 +548,7 @@
         for (const p of h) {
           if (["overview", "models", "parallel"].includes(p)) tab = p;
           if (["all", "30d", "7d", "today"].includes(p)) range = p;
-          if (["ag", "dsh", "claude"].includes(p)) srcFilter = p;
+          if (["ag", "dsh", "deepai", "claude", "cursor", "manus", "grok"].includes(p)) srcFilter = p;
           if (["tokens", "usd"].includes(p)) unit = p;
           if (p.startsWith("cur=")) forceCur = p.slice(4).toUpperCase();
         }
@@ -735,21 +744,50 @@
         "claude-opus-5-5-high": "Opus 5.5 (AG)",
         "claude-sonnet-5-5-high": "Sonnet 5.5 (AG)",
       };
+      function isDeepaiModel(m) {
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.source) return cat.source === "deepai";
+        const l = m.toLowerCase();
+        return l.startsWith("deepai:") || l.startsWith("deepai-");
+      }
+      function isCursorModel(m) {
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.source) return cat.source === "cursor";
+        return m.toLowerCase().startsWith("cursor:");
+      }
+      function isManusModel(m) {
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.source) return cat.source === "manus";
+        const l = m.toLowerCase();
+        return l.startsWith("manus-") || l === "manus";
+      }
+      function isGrokModel(m) {
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.source) return cat.source === "grok";
+        const l = m.toLowerCase();
+        return l.startsWith("grok-") || l === "grok";
+      }
       function isDshModel(m) {
         const cat = D && D.modelCatalog && D.modelCatalog[m];
         if (cat && cat.source) return cat.source === "dsh";
-        return m.startsWith("deepseek-") || m.includes("dsh");
+        return !isDeepaiModel(m) && (m.startsWith("deepseek-") || m.includes("dsh"));
       }
       function isAgModel(m) {
         const cat = D && D.modelCatalog && D.modelCatalog[m];
         if (cat && cat.source) return cat.source === "ag";
-        return m.startsWith("gemini-") || m.startsWith("MODEL_PLACEHOLDER") || m.endsWith("-high") || m.endsWith("-xhigh");
+        return !isDeepaiModel(m) && !isCursorModel(m) && !isManusModel(m) && !isGrokModel(m) && !isDshModel(m) && (m.startsWith("gemini-") || m.startsWith("MODEL_PLACEHOLDER") || m.endsWith("-high") || m.endsWith("-xhigh"));
       }
       function matchSrc(m) {
         if (srcFilter === "all") return true;
+        const cat = D && D.modelCatalog && D.modelCatalog[m];
+        if (cat && cat.source) return cat.source === srcFilter;
+        if (srcFilter === "deepai") return isDeepaiModel(m);
+        if (srcFilter === "cursor") return isCursorModel(m);
+        if (srcFilter === "manus") return isManusModel(m);
+        if (srcFilter === "grok") return isGrokModel(m);
         if (srcFilter === "dsh") return isDshModel(m);
         if (srcFilter === "ag") return isAgModel(m);
-        return !isAgModel(m) && !isDshModel(m);
+        return !isAgModel(m) && !isDshModel(m) && !isDeepaiModel(m) && !isCursorModel(m) && !isManusModel(m) && !isGrokModel(m);
       }
       function mname(m) {
         const cat = D && D.modelCatalog && D.modelCatalog[m];
@@ -774,6 +812,10 @@
         if (cat && Array.isArray(cat.hsl) && cat.hsl.length === 3) {
           return `hsl(${Math.round(cat.hsl[0])} ${Math.round(cat.hsl[1])}% ${Math.round(cat.hsl[2])}%)`;
         }
+        if (k.toLowerCase().startsWith("deepai:") || k.toLowerCase().startsWith("deepai-")) return "hsl(172 82% 52%)";
+        if (k.toLowerCase().startsWith("cursor:")) return "hsl(252 84% 68%)";
+        if (k.toLowerCase().startsWith("manus")) return "hsl(336 82% 64%)";
+        if (k.toLowerCase().startsWith("grok")) return k.includes("heavy") ? "hsl(32 95% 56%)" : "hsl(40 94% 58%)";
         if (k.startsWith("deepseek")) return k.includes("pro") ? "hsl(238 84% 68%)" : "hsl(217 91% 62%)";
         if (k.includes("helium")) return "hsl(328 82% 65%)";
         if (k.includes("orchestrator")) return "hsl(186 82% 56%)";
@@ -886,6 +928,15 @@
           "</div>"
         );
       }
+      function srcHueSat(s) {
+        if (s === "deepai") return "172 82%";
+        if (s === "dsh") return "217 91%";
+        if (s === "cursor") return "252 84%";
+        if (s === "manus") return "336 82%";
+        if (s === "grok") return "40 94%";
+        if (s === "ag") return "199 85%";
+        return "15 63%";
+      }
       function heat() {
         const td = todayDate();
         const end = new Date(td);
@@ -894,17 +945,26 @@
         st.setDate(end.getDate() - 181);
         const cells = [];
         let mx = 0;
+        const srcs = ["deepai", "dsh", "cursor", "manus", "grok", "ag", "claude"];
         for (let i = 0; i < 182; i++) {
           const dt = new Date(st);
           dt.setDate(st.getDate() + i);
           const k = key(dt),
             dx = day.get(k);
           const val = dx ? (srcFilter === "all" ? dx.tok : (dx.src && dx.src[srcFilter]) || 0) : 0;
-          const isAg =
-            srcFilter === "ag" ||
-            (srcFilter === "all" && dx && dx.src && (dx.src.ag || 0) >= (dx.src.claude || 0));
+          let dom = srcFilter === "all" ? "claude" : srcFilter;
+          if (srcFilter === "all" && dx && dx.src) {
+            let bestV = 0;
+            for (const s of srcs) {
+              const sv = dx.src[s] || 0;
+              if (sv > bestV) {
+                bestV = sv;
+                dom = s;
+              }
+            }
+          }
           mx = Math.max(mx, val);
-          cells.push({ k, val, isAg, fut: dt > td });
+          cells.push({ k, val, dom, fut: dt > td });
         }
         let h = '<div class="heat">';
         for (let w = 0; w < 26; w++) {
@@ -917,7 +977,7 @@
             }
             const t = mx ? Math.sqrt(x.val / mx) : 0,
               L = t === 0 ? null : 80 - Math.ceil(t * 4) * 8;
-            const hue = x.isAg ? "var(--ag)" : "var(--accent)";
+            const hue = srcHueSat(x.dom);
             h +=
               '<div class="c" data-tip="D|' +
               x.k +
@@ -1017,7 +1077,18 @@
         const tk = ticks(mx),
           top = tk[tk.length - 1] || 1;
         const st = (range === "today" ? D.srcTodayTok : D.srcTok) || {};
-        const srcStr = "AG: " + sr(st.ag || 0) + " \u00b7 Claude: " + sr(st.claude || 0);
+        const srcStr = [
+          ["AG", "ag"],
+          ["DSH", "dsh"],
+          ["DeepAI", "deepai"],
+          ["Claude", "claude"],
+          ["Cursor", "cursor"],
+          ["Manus", "manus"],
+          ["Grok", "grok"],
+        ]
+          .filter(([, k]) => (st[k] || 0) > 0 || k === "ag" || k === "claude")
+          .map(([lbl, k]) => lbl + ": " + sr(st[k] || 0))
+          .join(" \u00b7 ");
         let h =
           '<div class="unitbar"><span class="srcsum">' +
           srcStr +
@@ -1266,7 +1337,7 @@
             (D.nowIdx || 0) * W +
             '%"></span></div></div>';
           flanes.forEach((l) => {
-            const col = l.src === "ag" ? "hsl(199 85% 58%)" : "hsl(15 63% 64%)";
+            const col = "hsl(" + srcHueSat(l.src || "claude") + " 58%)";
             h +=
               '<div class="lane"><span class="ln" title="' +
               l.t.replace(/"/g, "") +

@@ -165,21 +165,21 @@ impl StatsApp {
             vec2(26.0, 22.0),
         );
 
-        // Health Check & Auto-Model pill
+        // Dual-machine Health Check pill (L+R AG + DSH + Auto Models)
         let h = &data.base.health;
-        let total_m = h.total_models.max(data.base.model_catalog.len());
-        let all_ok = h.peer_merged || h.local_ag > 0 || h.local_dsh > 0 || h.local_claude > 0;
-        let prefix = if h.peer_merged { "SYNC" } else { "LOCAL" };
+        let all_ok = h.peer_merged && h.local_ag > 0 && h.peer_ag > 0;
         let pill_txt = if !data.base.new_models.is_empty() {
-            format!("{} · +{} NEW", prefix, data.base.new_models.len())
-        } else if total_m > 0 {
-            format!("{} · {}M", prefix, total_m)
+            format!("SYNC · +{} NEW", data.base.new_models.len())
+        } else if all_ok {
+            format!("SYNC · {}M", h.total_models.max(data.base.model_catalog.len()))
+        } else if h.peer_merged {
+            "SYNC".to_string()
         } else {
-            prefix.to_string()
+            "LOCAL".to_string()
         };
-        let pill_w = if !data.base.new_models.is_empty() { 94.0 } else { 76.0 };
+        let pill_w = if !data.base.new_models.is_empty() { 84.0 } else { 64.0 };
         let pill_rect = Rect::from_min_size(
-            pos2(bar_rect.left() + 86.0, bar_rect.top() + 6.0),
+            pos2(bar_rect.left() + 108.0, bar_rect.top() + 6.0),
             vec2(pill_w, 18.0),
         );
         let pill_resp = ui.interact(pill_rect, ui.id().with("nghealth"), Sense::hover());
@@ -244,6 +244,34 @@ impl StatsApp {
                 fmt_sr(h.local_dsh_tok),
                 h.peer_dsh,
                 fmt_sr(h.peer_dsh_tok)
+            ));
+            ui.label(format!(
+                "DeepAI:      Local {} ({}) | Peer {} ({})",
+                h.local_deepai,
+                fmt_sr(h.local_deepai_tok),
+                h.peer_deepai,
+                fmt_sr(h.peer_deepai_tok)
+            ));
+            ui.label(format!(
+                "Cursor:      Local {} ({}) | Peer {} ({})",
+                h.local_cursor,
+                fmt_sr(h.local_cursor_tok),
+                h.peer_cursor,
+                fmt_sr(h.peer_cursor_tok)
+            ));
+            ui.label(format!(
+                "Manus:       Local {} ({}) | Peer {} ({})",
+                h.local_manus,
+                fmt_sr(h.local_manus_tok),
+                h.peer_manus,
+                fmt_sr(h.peer_manus_tok)
+            ));
+            ui.label(format!(
+                "Grok:        Local {} ({}) | Peer {} ({})",
+                h.local_grok,
+                fmt_sr(h.local_grok_tok),
+                h.peer_grok,
+                fmt_sr(h.peer_grok_tok)
             ));
             ui.label(format!(
                 "Claude:      Local {} | Peer {}",
@@ -450,7 +478,7 @@ impl StatsApp {
         let m0 = l.models.first();
         let mname = m0
             .map(|m| m.name.as_str())
-            .unwrap_or("Local Model");
+            .unwrap_or("Local LLM");
         let online = m0.map(|m| m.online).unwrap_or(false);
         let studio = m0.map(|m| m.studio_alive).unwrap_or(false);
         let dot_col = if online {
@@ -467,7 +495,7 @@ impl StatsApp {
                 "ONLINE"
             }
         } else if studio {
-            "LOCAL STANDBY"
+            "STUDIO STANDBY"
         } else {
             "OFFLINE"
         };
@@ -552,6 +580,70 @@ impl StatsApp {
             });
     }
 
+    fn draw_grok_live_card(&self, ui: &mut egui::Ui, data: &MergedData) {
+        let Some(g) = data.base.grok_live.as_ref() else {
+            return;
+        };
+        let g_tok = data.base.src_tok.get("grok").copied().unwrap_or(0);
+        if self.src_filter != SrcFilter::Grok
+            && !(self.src_filter == SrcFilter::All && g_tok > 0 && !g.plan.is_empty())
+        {
+            return;
+        }
+        let g_today = data.base.src_today_tok.get("grok").copied().unwrap_or(0);
+        let st_txt = if g.status == "cli_live" || g.status == "cdp_live" || g.status == "api_synced" {
+            "AUTO-SYNCED"
+        } else {
+            "LOCAL SYNC"
+        };
+        let left_lbl = if g.plan.is_empty() {
+            format!("Grok · {}", st_txt)
+        } else {
+            format!("Grok · {} · {}", g.plan, st_txt)
+        };
+        let ts_short = if g.updated.len() >= 19 {
+            &g.updated[11..19]
+        } else {
+            g.updated.as_str()
+        };
+        let mut right_parts = Vec::new();
+        if g.synced_convs > 0 {
+            right_parts.push(format!("{} chats", fmt_num(g.synced_convs)));
+        }
+        right_parts.push(format!("{} total", fmt_sr(g_tok)));
+        if g_today > 0 {
+            right_parts.push(format!("{} today", fmt_sr(g_today)));
+        }
+        if !ts_short.is_empty() {
+            right_parts.push(ts_short.to_string());
+        }
+        Frame::new()
+            .fill(Color32::from_rgb(0x36, 0x2f, 0x22))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x6b, 0x52, 0x24)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(9, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot_r, _) = ui.allocate_exact_size(vec2(8.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 3.2, AMBER);
+                    ui.label(
+                        RichText::new(left_lbl)
+                            .size(10.8)
+                            .strong()
+                            .color(Color32::from_rgb(0xfd, 0xe6, 0x8a)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(right_parts.join(" · "))
+                                .size(10.0)
+                                .monospace()
+                                .color(MUTED),
+                        );
+                    });
+                });
+            });
+    }
+
     fn draw_heatmap(&self, ui: &mut egui::Ui, data: &MergedData) {
         let td = parse_ymd(&data.base.today);
         let wd_sun0 = td.weekday().num_days_from_sunday() as i64;
@@ -569,30 +661,47 @@ impl StatsApp {
                     SrcFilter::All => d.tok,
                     SrcFilter::Ag => d.src.get("ag").copied().unwrap_or(0),
                     SrcFilter::Dsh => d.src.get("dsh").copied().unwrap_or(0),
+                    SrcFilter::DeepAi => d.src.get("deepai").copied().unwrap_or(0),
                     SrcFilter::Claude => d.src.get("claude").copied().unwrap_or(0),
+                    SrcFilter::Cursor => d.src.get("cursor").copied().unwrap_or(0),
+                    SrcFilter::Manus => d.src.get("manus").copied().unwrap_or(0),
+                    SrcFilter::Grok => d.src.get("grok").copied().unwrap_or(0),
                     SrcFilter::Local => d.src.get("local").copied().unwrap_or(0),
                 },
                 None => 0,
             };
-            let s_ag = dx.and_then(|d| d.src.get("ag")).copied().unwrap_or(0);
-            let s_dsh = dx.and_then(|d| d.src.get("dsh")).copied().unwrap_or(0);
-            let s_cl = dx.and_then(|d| d.src.get("claude")).copied().unwrap_or(0);
-            let s_loc = dx.and_then(|d| d.src.get("local")).copied().unwrap_or(0);
-            let dom = match self.src_filter {
-                SrcFilter::Local => 2u8,
-                SrcFilter::Dsh => 3u8,
-                SrcFilter::Ag => 1u8,
-                SrcFilter::Claude => 0u8,
+            let dom: u8 = match self.src_filter {
+                SrcFilter::Claude => 0,
+                SrcFilter::Ag => 1,
+                SrcFilter::Local => 2,
+                SrcFilter::Dsh => 3,
+                SrcFilter::DeepAi => 4,
+                SrcFilter::Cursor => 5,
+                SrcFilter::Manus => 6,
+                SrcFilter::Grok => 7,
                 SrcFilter::All => {
-                    if s_loc >= s_ag && s_loc >= s_cl && s_loc >= s_dsh && s_loc > 0 {
-                        2
-                    } else if s_dsh >= s_ag && s_dsh >= s_cl && s_dsh > 0 {
-                        3
-                    } else if s_ag >= s_cl {
-                        1
-                    } else {
-                        0
+                    let cands: [(&str, u8); 8] = [
+                        ("local", 2),
+                        ("deepai", 4),
+                        ("dsh", 3),
+                        ("cursor", 5),
+                        ("manus", 6),
+                        ("grok", 7),
+                        ("ag", 1),
+                        ("claude", 0),
+                    ];
+                    let mut best_id = 0u8;
+                    let mut best_v = 0u64;
+                    if let Some(d) = dx {
+                        for (k, id) in cands {
+                            let sv = d.src.get(k).copied().unwrap_or(0);
+                            if sv > best_v {
+                                best_v = sv;
+                                best_id = id;
+                            }
+                        }
                     }
+                    best_id
                 }
             };
             mx = mx.max(val);
@@ -627,6 +736,10 @@ impl StatsApp {
                     let (hue, sat) = match dom {
                         2 => (145.0, 82.0),
                         3 => (217.0, 91.0),
+                        4 => (172.0, 82.0),
+                        5 => (252.0, 84.0),
+                        6 => (336.0, 82.0),
+                        7 => (40.0, 94.0),
                         1 => (199.0, 85.0),
                         _ => (15.0, 63.0),
                     };
@@ -659,7 +772,11 @@ impl StatsApp {
                 SrcFilter::All => true,
                 SrcFilter::Ag => c.src == "ag",
                 SrcFilter::Dsh => c.src == "dsh",
+                SrcFilter::DeepAi => c.src == "deepai",
                 SrcFilter::Claude => c.src == "claude",
+                SrcFilter::Cursor => c.src == "cursor",
+                SrcFilter::Manus => c.src == "manus",
+                SrcFilter::Grok => c.src == "grok",
                 SrcFilter::Local => c.src == "local",
             })
             .take(5)
@@ -727,15 +844,30 @@ impl StatsApp {
         } else {
             &data.base.src_tok
         };
-        let src_sum = format!(
-            "AG: {} · DSH: {} · Cl: {} · Loc: {}",
-            fmt_sr(st.get("ag").copied().unwrap_or(0)),
-            fmt_sr(st.get("dsh").copied().unwrap_or(0)),
-            fmt_sr(st.get("claude").copied().unwrap_or(0)),
-            fmt_sr(st.get("local").copied().unwrap_or(0))
-        );
+        let src_sum = [
+            ("AG", "ag"),
+            ("DSH", "dsh"),
+            ("DA", "deepai"),
+            ("Cl", "claude"),
+            ("Cur", "cursor"),
+            ("Man", "manus"),
+            ("Grk", "grok"),
+            ("Loc", "local"),
+        ]
+        .iter()
+        .filter_map(|(lbl, k)| {
+            let v = st.get(*k).copied().unwrap_or(0);
+            if v > 0 || *k == "ag" || *k == "dsh" || *k == "claude" {
+                Some(format!("{}:{}", lbl, fmt_sr(v)))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
         ui.horizontal(|ui| {
-            ui.label(RichText::new(src_sum).size(10.8).color(MUTED));
+            ui.add(egui::Label::new(RichText::new(&src_sum).size(10.0).color(MUTED)).truncate())
+                .on_hover_text(&src_sum);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let cur_lbl = match self.currency {
@@ -1118,7 +1250,11 @@ impl StatsApp {
                     SrcFilter::All => true,
                     SrcFilter::Ag => l.src == "ag",
                     SrcFilter::Dsh => l.src == "dsh",
+                    SrcFilter::DeepAi => l.src == "deepai",
                     SrcFilter::Claude => l.src == "claude",
+                    SrcFilter::Cursor => l.src == "cursor",
+                    SrcFilter::Manus => l.src == "manus",
+                    SrcFilter::Grok => l.src == "grok",
                     SrcFilter::Local => l.src == "local",
                 })
                 .collect();
@@ -1182,7 +1318,11 @@ impl StatsApp {
                 ui.add_space(2.0);
                 let col = match lane.src.as_str() {
                     "local" => hsl_to_color32(145.0, 82.0, 52.0),
+                    "deepai" => hsl_to_color32(172.0, 82.0, 52.0),
                     "dsh" => hsl_to_color32(217.0, 91.0, 62.0),
+                    "cursor" => hsl_to_color32(252.0, 84.0, 68.0),
+                    "manus" => hsl_to_color32(336.0, 82.0, 64.0),
+                    "grok" => hsl_to_color32(40.0, 94.0, 58.0),
                     "ag" => hsl_to_color32(199.0, 85.0, 58.0),
                     _ => hsl_to_color32(15.0, 63.0, 64.0),
                 };
@@ -1395,7 +1535,7 @@ impl eframe::App for StatsApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Parent PID watchdog (for seamless PyToolbox toggle-off!)
+        // Parent PID watchdog (close cleanly if parent process exits)
         if let Some(ppid) = self.parent_pid {
             if self.last_parent_check.elapsed() >= Duration::from_millis(300) {
                 self.last_parent_check = Instant::now();
@@ -1530,66 +1670,35 @@ impl eframe::App for StatsApp {
                                                 );
                                             });
 
-                                            // Row 2: Source filters + 1:1 Live clock
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 2.0;
-                                                if Self::seg_button(
-                                                    ui,
-                                                    "All",
-                                                    self.src_filter == SrcFilter::All,
-                                                    true,
-                                                ) {
-                                                    self.src_filter = SrcFilter::All;
+                                            // Row 2: Source filters (compact wrapped) + 1:1 Live clock
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(2.0, 3.0);
+                                                let pills: [(&str, SrcFilter); 9] = [
+                                                    ("All", SrcFilter::All),
+                                                    ("AG", SrcFilter::Ag),
+                                                    ("DSH", SrcFilter::Dsh),
+                                                    ("DeepAI", SrcFilter::DeepAi),
+                                                    ("Claude", SrcFilter::Claude),
+                                                    ("Cursor", SrcFilter::Cursor),
+                                                    ("Manus", SrcFilter::Manus),
+                                                    ("Grok", SrcFilter::Grok),
+                                                    ("Local", SrcFilter::Local),
+                                                ];
+                                                for (lbl, flt) in pills {
+                                                    if Self::seg_button(ui, lbl, self.src_filter == flt, true) {
+                                                        self.src_filter = flt;
+                                                    }
                                                 }
-                                                if Self::seg_button(
-                                                    ui,
-                                                    "AG",
-                                                    self.src_filter == SrcFilter::Ag,
-                                                    true,
-                                                ) {
-                                                    self.src_filter = SrcFilter::Ag;
-                                                }
-                                                if Self::seg_button(
-                                                    ui,
-                                                    "DSH",
-                                                    self.src_filter == SrcFilter::Dsh,
-                                                    true,
-                                                ) {
-                                                    self.src_filter = SrcFilter::Dsh;
-                                                }
-                                                if Self::seg_button(
-                                                    ui,
-                                                    "Claude",
-                                                    self.src_filter == SrcFilter::Claude,
-                                                    true,
-                                                ) {
-                                                    self.src_filter = SrcFilter::Claude;
-                                                }
-                                                if Self::seg_button(
-                                                    ui,
-                                                    "Local",
-                                                    self.src_filter == SrcFilter::Local,
-                                                    true,
-                                                ) {
-                                                    self.src_filter = SrcFilter::Local;
-                                                }
-
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(format!("1:1 Live · {}", clock))
-                                                                .size(10.8)
-                                                                .monospace()
-                                                                .color(MUTED),
-                                                        );
-                                                        let (dr, _) = ui.allocate_exact_size(
-                                                            vec2(8.0, 14.0),
-                                                            Sense::hover(),
-                                                        );
-                                                        ui.painter()
-                                                            .circle_filled(dr.center(), 3.5, GREEN);
-                                                    },
+                                                let (dr, _) = ui.allocate_exact_size(
+                                                    vec2(8.0, 14.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(dr.center(), 3.2, GREEN);
+                                                ui.label(
+                                                    RichText::new(format!("1:1 · {}", clock))
+                                                        .size(10.2)
+                                                        .monospace()
+                                                        .color(MUTED),
                                                 );
                                             });
 
@@ -1599,6 +1708,7 @@ impl eframe::App for StatsApp {
                                                 Tab::Overview => {
                                                     self.draw_kpi_tiles(ui, &data, &ranged);
                                                     self.draw_local_live_card(ui, &data);
+                                                    self.draw_grok_live_card(ui, &data);
                                                     self.draw_heatmap(ui, &data);
                                                     self.draw_top_chats(ui, &data);
                                                 }

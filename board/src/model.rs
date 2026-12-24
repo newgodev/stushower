@@ -80,15 +80,41 @@ pub struct HealthCheck {
     pub peer_ag: usize,
     pub local_dsh: usize,
     pub peer_dsh: usize,
+    pub local_deepai: usize,
+    pub peer_deepai: usize,
     pub local_claude: usize,
     pub peer_claude: usize,
+    pub local_cursor: usize,
+    pub peer_cursor: usize,
+    pub local_manus: usize,
+    pub peer_manus: usize,
+    pub local_grok: usize,
+    pub peer_grok: usize,
     pub local_ag_tok: u64,
     pub peer_ag_tok: u64,
     pub local_dsh_tok: u64,
     pub peer_dsh_tok: u64,
+    pub local_deepai_tok: u64,
+    pub peer_deepai_tok: u64,
+    pub local_cursor_tok: u64,
+    pub peer_cursor_tok: u64,
+    pub local_manus_tok: u64,
+    pub peer_manus_tok: u64,
+    pub local_grok_tok: u64,
+    pub peer_grok_tok: u64,
     pub peer_merged: bool,
     pub total_models: usize,
     pub auto_models: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrokLiveInfo {
+    pub ts: i64,
+    pub updated: String,
+    pub plan: String,
+    pub status: String,
+    pub synced_convs: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +154,8 @@ pub struct BaseData {
     #[serde(rename = "newModels")]
     pub new_models: Vec<String>,
     pub health: HealthCheck,
+    #[serde(rename = "grokLive")]
+    pub grok_live: Option<GrokLiveInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -207,7 +235,11 @@ pub enum SrcFilter {
     All,
     Ag,
     Dsh,
+    DeepAi,
     Claude,
+    Cursor,
+    Manus,
+    Grok,
     Local,
 }
 
@@ -227,13 +259,36 @@ pub fn is_local_model(m: &str) -> bool {
     m.starts_with("local:")
 }
 
+pub fn is_deepai_model(m: &str) -> bool {
+    let low = m.to_ascii_lowercase();
+    low.starts_with("deepai:") || low.starts_with("deepai-")
+}
+
+pub fn is_cursor_model(m: &str) -> bool {
+    m.to_ascii_lowercase().starts_with("cursor:")
+}
+
+pub fn is_manus_model(m: &str) -> bool {
+    let low = m.to_ascii_lowercase();
+    low.starts_with("manus-") || low == "manus"
+}
+
+pub fn is_grok_model(m: &str) -> bool {
+    let low = m.to_ascii_lowercase();
+    low.starts_with("grok-") || low == "grok"
+}
+
 pub fn is_dsh_model(m: &str) -> bool {
     let low = m.to_ascii_lowercase();
-    low.starts_with("deepseek") || low.starts_with("dsh:")
+    !is_deepai_model(m) && (low.starts_with("deepseek") || low.starts_with("dsh:"))
 }
 
 pub fn is_ag_model(m: &str) -> bool {
     !is_local_model(m)
+        && !is_deepai_model(m)
+        && !is_cursor_model(m)
+        && !is_manus_model(m)
+        && !is_grok_model(m)
         && !is_dsh_model(m)
         && (m.starts_with("gemini-")
             || m.starts_with("MODEL_PLACEHOLDER")
@@ -256,16 +311,32 @@ pub fn match_src_with_catalog(
             SrcFilter::All => true,
             SrcFilter::Ag => meta.source == "ag",
             SrcFilter::Dsh => meta.source == "dsh",
+            SrcFilter::DeepAi => meta.source == "deepai",
             SrcFilter::Claude => meta.source == "claude",
+            SrcFilter::Cursor => meta.source == "cursor",
+            SrcFilter::Manus => meta.source == "manus",
+            SrcFilter::Grok => meta.source == "grok",
             SrcFilter::Local => meta.source == "local",
         };
     }
     match filter {
         SrcFilter::All => true,
         SrcFilter::Local => is_local_model(m),
+        SrcFilter::DeepAi => is_deepai_model(m),
+        SrcFilter::Cursor => is_cursor_model(m),
+        SrcFilter::Manus => is_manus_model(m),
+        SrcFilter::Grok => is_grok_model(m),
         SrcFilter::Dsh => is_dsh_model(m),
         SrcFilter::Ag => is_ag_model(m),
-        SrcFilter::Claude => !is_ag_model(m) && !is_dsh_model(m) && !is_local_model(m),
+        SrcFilter::Claude => {
+            !is_ag_model(m)
+                && !is_dsh_model(m)
+                && !is_deepai_model(m)
+                && !is_cursor_model(m)
+                && !is_manus_model(m)
+                && !is_grok_model(m)
+                && !is_local_model(m)
+        }
     }
 }
 
@@ -395,6 +466,18 @@ pub fn model_color(k: &str, idx: usize) -> Color32 {
             hsl_to_color32(145.0, 82.0, 52.0)
         } else {
             hsl_to_color32(42.0, 95.0, 58.0)
+        }
+    } else if low.starts_with("deepai:") || low.starts_with("deepai-") {
+        hsl_to_color32(172.0, 82.0, 52.0)
+    } else if low.starts_with("cursor:") {
+        hsl_to_color32(252.0, 84.0, 68.0)
+    } else if low.starts_with("manus") {
+        hsl_to_color32(336.0, 82.0, 64.0)
+    } else if low.starts_with("grok") {
+        if low.contains("heavy") {
+            hsl_to_color32(32.0, 95.0, 56.0)
+        } else {
+            hsl_to_color32(40.0, 94.0, 58.0)
         }
     } else if low.starts_with("deepseek") || low.starts_with("dsh:") {
         if low.contains("pro") || low.contains("r1") {
@@ -604,7 +687,7 @@ pub fn merge_data(base_opt: Option<&BaseData>, local_opt: Option<&LocalLive>) ->
                 .then_with(|| c.today_tok.cmp(&a.today_tok))
                 .then_with(|| c.tok.cmp(&a.tok))
         });
-        tc.truncate(12);
+        tc.truncate(30);
         b.top_chats = tc;
 
         let loc_run = if l.running_agents > 0 {

@@ -1,9 +1,9 @@
 # stushower
 
-Your own local usage stats board for **Claude Code**, **Google Antigravity**, and **DeepSeek Harness (`.dsh`)** —
-sessions, messages, tokens (`in / cache / out`), estimated API value, a 26-week dual-hue heatmap,
-live "running now" lanes, multi-machine merge with health checks, auto-model detection, and an
-optional **pure-Rust native desktop widget**. Built entirely from the transcripts already on your
+Your own local usage stats board for **Claude Code**, **Google Antigravity**, **DeepSeek Harness (`.dsh`)**, **DeepAI Code (`.deepai-code`)**, **Cursor**, **Manus exports**, and **Grok** —
+sessions, messages, tokens (`in / cache / out`), estimated API value, a 26-week multi-source heatmap,
+live "running now" lanes, multi-machine merge with deduplication and health checks, auto-model detection,
+and an optional **pure-Rust native desktop widget**. Built entirely from the transcripts already on your
 machine. **Nothing is ever uploaded.**
 
 **[Live Interactive Demo](https://newgodev.github.io/stushower/)**
@@ -13,6 +13,14 @@ machine. **Nothing is ever uploaded.**
 Works out of the box with pure Python + HTML, accelerates ~7× with the multi-core Rust scanner
 (`rust/`), and optionally renders as a standalone ~5 MB native desktop board (`board/`) with zero
 WebView2 / Electron overhead and hardware-antialiased 16px transparent rounded corners.
+
+## What's new in v0.4
+
+- **DeepAI Code (`~/.deepai-code`) Native Rust Scanner** — parses both `pi/deepai/sessions/**/*.jsonl` (exact API token usage) and bundled `dsh/storages/session_projcache/sessions/*.json`, automatically deduplicated by session UUID against standalone `~/.dsh`.
+- **Cursor IDE Support** — incrementally reads Cursor's `state.vscdb` (`cursorDiskKV` composer & bubble telemetry) read-only, deduplicated by `(composerId, bubbleId)` with zero lock contention.
+- **Manus Manual Export Auto-Detection & Zero-Duplication** — automatically detects manually exported `manus-*-getSessionV2*.json` files in `~/Downloads` (or `--manus-dir`), merges progressive snapshot copies (`(1)`, `(2)`, `(3)`...) by `(session_id, event.id)`, and deduplicates across machines via `--merge-cache`.
+- **Grok CLI & Export Auto-Sync** — reads exact per-turn token/cost `usage.json` (and `updates.jsonl` fallback) from `~/.grok/sessions/**`, optional exported Grok web conversation JSONs (`--grok-exports`), and optional live `grok usage --json` telemetry.
+- **7-Source Dashboard UI & Native Board** — updated filter pills (`All` / `AG` / `DSH` / `DeepAI` / `Claude` / `Cursor` / `Manus` / `Grok`), distinct per-source signature heatmap & chart hues, and expanded multi-machine health checks.
 
 ## What's new in v0.3
 
@@ -24,7 +32,7 @@ WebView2 / Electron overhead and hardware-antialiased 16px transparent rounded c
 
 ## What it shows
 
-- **Source Filter (`All` / `Antigravity` / `DSH` / `Claude` / `Local`)** — inspect Google Antigravity (`Gemini 4 Neon / Carbon / Hydrogen / Helium / Orchestrator` + AG Claude), DeepSeek Harness, Claude Code, and optional local model reports together or separately.
+- **Source Filter (`All` / `AG` / `DSH` / `DeepAI` / `Claude` / `Cursor` / `Manus` / `Grok`)** — inspect Google Antigravity, DeepSeek Harness, DeepAI Code, Claude Code, Cursor, Manus exports, and Grok together or separately.
 - **Overview** — Sessions (with live running count), Messages (with tool calls), Total tokens (`in / cache / out`), Cache saved, API value, Favorite model, a 182-day heatmap, Top Active Sessions, and a rotating one-liner.
 - **Models** — stacked daily (or hourly for Today) chart in tokens or money, source split totals, and a per-model breakdown with input / cache-read / output tokens and share.
 - **Parallel** — live concurrent sessions running at once, today as dual-color lanes and over time as bars, with your all-time record.
